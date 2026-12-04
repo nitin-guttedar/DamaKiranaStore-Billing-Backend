@@ -12,6 +12,7 @@ const LOCAL_JSON_DIR = path.resolve(__dirname, '../../data/local_json');
  * as clean, indented JSON files on the local filesystem.
  */
 export function syncLocalDiskJson(storeId = null) {
+  if (process.env.VERCEL) return;
   try {
     if (!fs.existsSync(LOCAL_JSON_DIR)) {
       fs.mkdirSync(LOCAL_JSON_DIR, { recursive: true });
