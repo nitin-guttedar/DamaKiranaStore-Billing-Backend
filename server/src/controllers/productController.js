@@ -1,63 +1,122 @@
 import crypto from 'crypto';
 import { getDb } from '../db/index.js';
+import {
+  ensureStoreCatalogHydrated,
+  upsertMongoProduct,
+  upsertMongoCategory
+} from '../db/mongo.js';
 
-export function getProducts(req, res) {
-  const storeId = req.user.storeId;
-  const { q, categoryId, lowStock, activeOnly = '1', page = 1, limit = 100 } = req.query;
-  const db = getDb();
+export async function getProducts(req, res) {
+  try {
+    const storeId = req.user.storeId;
+    await ensureStoreCatalogHydrated(storeId);
+    const { q, categoryId, lowStock, activeOnly = '1' } = req.query;
+    const db = getDb();
 
-  let query = `
-    SELECT p.*, c.name as category_name, s.name as supplier_name
-    FROM products p
-    LEFT JOIN categories c ON p.category_id = c.id
-    LEFT JOIN suppliers s ON p.supplier_id = s.id
-    WHERE p.store_id = ?
-  `;
-  const params = [storeId];
+    let query = `
+      SELECT p.*, c.name as category_name, s.name as supplier_name
+      FROM products p
+      LEFT JOIN categories c ON p.category_id = c.id
+      LEFT JOIN suppliers s ON p.supplier_id = s.id
+      WHERE p.store_id = ?
+    `;
+    const params = [storeId];
 
-  if (activeOnly === '1') {
-    query += ' AND p.is_active = 1';
+    if (activeOnly === '1') {
+      query += ' AND p.is_active = 1';
+    }
+
+    if (categoryId) {
+      query += ' AND p.category_id = ?';
+      params.push(categoryId);
+    }
+
+    if (lowStock === '1') {
+      query += ' AND p.stock_quantity <= p.reorder_threshold';
+    }
+
+    if (q && q.trim()) {
+      const trimmed = q.trim();
+      if (/^\d+$/.test(trimmed)) {
+        query += ' AND (p.barcode = ? OR LOWER(COALESCE(p.sku, \'\')) = LOWER(?))';
+        params.push(trimmed, trimmed);
+        query += ` ORDER BY
+          CASE WHEN p.barcode = ? THEN 0 ELSE 1 END,
+          p.name ASC`;
+        params.push(trimmed);
+      } else {
+        const term = `%${trimmed}%`;
+        const prefix = `${trimmed}%`;
+        query += ' AND (p.name LIKE ? OR p.barcode LIKE ? OR p.sku LIKE ? OR p.brand LIKE ?)';
+        params.push(term, term, term, term);
+        query += ` ORDER BY
+          CASE
+            WHEN LOWER(COALESCE(p.barcode, '')) = LOWER(?) THEN 0
+            WHEN LOWER(COALESCE(p.sku, '')) = LOWER(?) THEN 1
+            WHEN COALESCE(p.barcode, '') LIKE ? THEN 2
+            ELSE 3
+          END,
+          p.name ASC`;
+        params.push(trimmed, trimmed, prefix);
+      }
+    } else {
+      query += ' ORDER BY p.name ASC';
+    }
+
+    const products = db.query(query, params);
+    res.json({ success: true, count: products.length, products });
+  } catch (err) {
+    res.status(500).json({ success: false, error: err.message });
   }
-
-  if (categoryId) {
-    query += ' AND p.category_id = ?';
-    params.push(categoryId);
-  }
-
-  if (lowStock === '1') {
-    query += ' AND p.stock_quantity <= p.reorder_threshold';
-  }
-
-  if (q && q.trim()) {
-    const term = `%${q.trim()}%`;
-    query += ' AND (p.name LIKE ? OR p.barcode LIKE ? OR p.sku LIKE ? OR p.brand LIKE ?)';
-    params.push(term, term, term, term);
-  }
-
-  query += ' ORDER BY p.name ASC';
-
-  const products = db.query(query, params);
-  res.json({ success: true, count: products.length, products });
 }
 
-export function getProductByBarcode(req, res) {
-  const storeId = req.user.storeId;
-  const { barcode } = req.params;
-  const db = getDb();
-
-  const product = db.get(
-    `SELECT p.*, c.name as category_name
-     FROM products p
-     LEFT JOIN categories c ON p.category_id = c.id
-     WHERE p.store_id = ? AND (p.barcode = ? OR p.sku = ?) AND p.is_active = 1`,
-    [storeId, barcode, barcode]
+function getNextSerialBarcode(db, storeId) {
+  const rows = db.query(
+    'SELECT barcode FROM products WHERE store_id = ? AND barcode IS NOT NULL',
+    [storeId]
   );
-
-  if (!product) {
-    return res.status(404).json({ success: false, error: 'Product not found for scanned barcode' });
+  const used = new Set();
+  let maxSerial = 99;
+  for (const r of rows) {
+    const b = String(r.barcode).trim();
+    used.add(b);
+    if (/^\d{1,7}$/.test(b)) {
+      const n = parseInt(b, 10);
+      if (n > maxSerial) maxSerial = n;
+    }
   }
+  let next = maxSerial + 1;
+  while (used.has(String(next))) {
+    next++;
+  }
+  return String(next);
+}
 
-  res.json({ success: true, product });
+export async function getProductByBarcode(req, res) {
+  try {
+    const storeId = req.user.storeId;
+    await ensureStoreCatalogHydrated(storeId);
+    const { barcode } = req.params;
+    const db = getDb();
+
+    const product = db.get(
+      `SELECT p.*, c.name as category_name
+       FROM products p
+       LEFT JOIN categories c ON p.category_id = c.id
+       WHERE p.store_id = ? AND (p.barcode = ? OR p.sku = ?) AND p.is_active = 1
+       ORDER BY CASE WHEN p.barcode = ? THEN 0 ELSE 1 END
+       LIMIT 1`,
+      [storeId, barcode, barcode, barcode]
+    );
+
+    if (!product) {
+      return res.status(404).json({ success: false, error: 'Product not found for scanned barcode' });
+    }
+
+    res.json({ success: true, product });
+  } catch (err) {
+    res.status(500).json({ success: false, error: err.message });
+  }
 }
 
 export function createProduct(req, res) {
@@ -86,21 +145,23 @@ export function createProduct(req, res) {
   }
 
   const db = getDb();
+  const trimmedBarcode = barcode ? String(barcode).trim() : '';
 
   // Validate duplicate barcode in store
-  if (barcode && barcode.trim()) {
+  if (trimmedBarcode) {
     const duplicate = db.get(
       'SELECT id, name FROM products WHERE store_id = ? AND barcode = ?',
-      [storeId, barcode.trim()]
+      [storeId, trimmedBarcode]
     );
     if (duplicate) {
       return res.status(400).json({
         success: false,
-        error: `Barcode '${barcode}' is already assigned to '${duplicate.name}'`
+        error: `Barcode '${trimmedBarcode}' is already assigned to '${duplicate.name}'`
       });
     }
   }
 
+  const finalBarcode = trimmedBarcode || getNextSerialBarcode(db, storeId);
   const productId = `prd_${crypto.randomUUID()}`;
   const parsedCost = parseFloat(purchaseCost) || 0;
   const parsedPrice = parseFloat(sellingPrice);
@@ -121,7 +182,7 @@ export function createProduct(req, res) {
         supplierId || null,
         name.trim(),
         sku ? sku.trim() : null,
-        barcode ? barcode.trim() : null,
+        finalBarcode,
         brand ? brand.trim() : null,
         unit,
         parsedCost,
@@ -147,7 +208,15 @@ export function createProduct(req, res) {
     }
   });
 
-  const created = db.get('SELECT * FROM products WHERE id = ?', [productId]);
+  const created = db.get(
+    `SELECT p.*, c.name as category_name, s.name as supplier_name
+     FROM products p
+     LEFT JOIN categories c ON p.category_id = c.id
+     LEFT JOIN suppliers s ON p.supplier_id = s.id
+     WHERE p.id = ?`,
+    [productId]
+  );
+  upsertMongoProduct(created).catch((e) => console.warn('[KiranaOS Mongo] Product upsert warning:', e.message));
   res.status(201).json({ success: true, product: created });
 }
 
@@ -236,7 +305,15 @@ export function updateProduct(req, res) {
     ]
   );
 
-  const updated = db.get('SELECT * FROM products WHERE id = ?', [id]);
+  const updated = db.get(
+    `SELECT p.*, c.name as category_name, s.name as supplier_name
+     FROM products p
+     LEFT JOIN categories c ON p.category_id = c.id
+     LEFT JOIN suppliers s ON p.supplier_id = s.id
+     WHERE p.id = ?`,
+    [id]
+  );
+  upsertMongoProduct(updated).catch((e) => console.warn('[KiranaOS Mongo] Product update warning:', e.message));
   res.json({ success: true, product: updated });
 }
 
@@ -285,6 +362,7 @@ export function adjustStock(req, res) {
   });
 
   const updated = db.get('SELECT * FROM products WHERE id = ?', [productId]);
+  upsertMongoProduct(updated).catch((e) => console.warn('[KiranaOS Mongo] Stock sync warning:', e.message));
   res.json({
     success: true,
     message: `Stock adjusted by ${qty > 0 ? '+' : ''}${qty} ${product.unit}`,
@@ -329,14 +407,19 @@ export function exportCsv(req, res) {
   res.send(header + rows);
 }
 
-export function getCategories(req, res) {
-  const storeId = req.user.storeId;
-  const db = getDb();
-  const categories = db.query(
-    'SELECT * FROM categories WHERE store_id = ? AND is_active = 1 ORDER BY name ASC',
-    [storeId]
-  );
-  res.json({ success: true, categories });
+export async function getCategories(req, res) {
+  try {
+    const storeId = req.user.storeId;
+    await ensureStoreCatalogHydrated(storeId);
+    const db = getDb();
+    const categories = db.query(
+      'SELECT * FROM categories WHERE store_id = ? AND is_active = 1 ORDER BY name ASC',
+      [storeId]
+    );
+    res.json({ success: true, categories });
+  } catch (err) {
+    res.status(500).json({ success: false, error: err.message });
+  }
 }
 
 export function createCategory(req, res) {
@@ -354,6 +437,7 @@ export function createCategory(req, res) {
       [id, storeId, name.trim(), description || '']
     );
     const created = db.get('SELECT * FROM categories WHERE id = ?', [id]);
+    upsertMongoCategory(created).catch((e) => console.warn('[KiranaOS Mongo] Category upsert warning:', e.message));
     res.status(201).json({ success: true, category: created });
   } catch (err) {
     res.status(400).json({ success: false, error: 'Category with this name already exists' });

@@ -161,13 +161,28 @@ export async function updateUser(req, res) {
     const isSuperAdmin = req.user.role === 'SUPER_ADMIN';
 
     const db = getDb();
-    const existing = db.get('SELECT * FROM users WHERE id = ?', [id]);
+    const sqliteExisting = db.get('SELECT * FROM users WHERE id = ?', [id]);
+    let existing = sqliteExisting;
+
+    // If not in SQLite, check MongoDB
+    if (!existing) {
+      try {
+        existing = await findMongoUserById(id);
+      } catch (e) {
+        console.warn('[KiranaOS Users] Mongo lookup warning:', e.message);
+      }
+    }
+
     if (!existing) {
       return res.status(404).json({ success: false, error: 'User not found' });
     }
 
     if (!isSuperAdmin && existing.store_id !== req.user.storeId) {
       return res.status(403).json({ success: false, error: 'Access denied: User does not belong to your store.' });
+    }
+
+    if (newPassword !== undefined && newPassword !== '' && newPassword.length < 6) {
+      return res.status(400).json({ success: false, error: 'Password must be at least 6 characters long.' });
     }
 
     const updates = {};
@@ -177,12 +192,16 @@ export async function updateUser(req, res) {
     if (isActive !== undefined) updates.is_active = isActive ? 1 : 0;
     if (newPassword && newPassword.length >= 6) {
       updates.password_hash = await AuthService.hashPassword(newPassword);
+      updates.must_change_password = 0;
     }
 
-    // Update in MongoDB
+    // Update in MongoDB (also mirrors to SQLite via syncUserToSqlite)
     try {
       await updateMongoUser(id, updates);
     } catch (e) {
+      if (!sqliteExisting) {
+        throw e;
+      }
       console.warn('[KiranaOS Mongo] Update warning:', e.message);
     }
 
@@ -193,7 +212,11 @@ export async function updateUser(req, res) {
     if (updates.phone !== undefined) { sets.push('phone = ?'); vals.push(updates.phone); }
     if (updates.role) { sets.push('role = ?'); vals.push(updates.role); }
     if (updates.is_active !== undefined) { sets.push('is_active = ?'); vals.push(updates.is_active); }
-    if (updates.password_hash) { sets.push('password_hash = ?'); vals.push(updates.password_hash); }
+    if (updates.password_hash) {
+      sets.push('password_hash = ?');
+      vals.push(updates.password_hash);
+      sets.push('must_change_password = 0');
+    }
 
     if (sets.length > 0) {
       sets.push('updated_at = CURRENT_TIMESTAMP');

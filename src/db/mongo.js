@@ -306,3 +306,250 @@ export async function seedMongoCredentials(seedUsers = []) {
     console.error('[KiranaOS Mongo] Failed to seed credentials into MongoDB:', err.message);
   }
 }
+
+const hydratedCatalogStores = new Set();
+
+export async function getCategoriesCollection() {
+  const db = await getMongoDb();
+  const col = db.collection('categories');
+  try {
+    await col.createIndex({ id: 1 }, { unique: true });
+    await col.createIndex({ store_id: 1 });
+  } catch (e) {}
+  return col;
+}
+
+export async function getProductsCollection() {
+  const db = await getMongoDb();
+  const col = db.collection('products');
+  try {
+    await col.createIndex({ id: 1 }, { unique: true });
+    await col.createIndex({ store_id: 1 });
+  } catch (e) {}
+  return col;
+}
+
+export async function upsertMongoCategory(cat) {
+  if (!cat || !cat.id) return;
+  const col = await getCategoriesCollection();
+  await col.updateOne(
+    { id: cat.id },
+    {
+      $set: {
+        id: cat.id,
+        store_id: cat.store_id,
+        name: cat.name,
+        description: cat.description || '',
+        is_active: cat.is_active !== undefined ? (cat.is_active ? 1 : 0) : 1,
+        created_at: cat.created_at || new Date().toISOString()
+      }
+    },
+    { upsert: true }
+  );
+}
+
+export async function upsertMongoProduct(prod) {
+  if (!prod || !prod.id) return;
+  const col = await getProductsCollection();
+  await col.updateOne(
+    { id: prod.id },
+    {
+      $set: {
+        id: prod.id,
+        store_id: prod.store_id,
+        category_id: prod.category_id || null,
+        supplier_id: prod.supplier_id || null,
+        name: prod.name,
+        sku: prod.sku || null,
+        barcode: prod.barcode || null,
+        brand: prod.brand || null,
+        unit: prod.unit || 'PCS',
+        purchase_cost: Number(prod.purchase_cost) || 0,
+        selling_price: Number(prod.selling_price) || 0,
+        mrp: Number(prod.mrp) || 0,
+        stock_quantity: Number(prod.stock_quantity) || 0,
+        reorder_threshold: Number(prod.reorder_threshold) || 10,
+        hsn_code: prod.hsn_code || '2106',
+        tax_rate: Number(prod.tax_rate) || 0,
+        is_loose_weight: prod.is_loose_weight ? 1 : 0,
+        expiry_date: prod.expiry_date || null,
+        is_active: prod.is_active !== undefined ? (prod.is_active ? 1 : 0) : 1,
+        created_at: prod.created_at || new Date().toISOString(),
+        updated_at: prod.updated_at || new Date().toISOString()
+      }
+    },
+    { upsert: true }
+  );
+}
+
+export async function syncLocalCatalogToMongo(storeId = null) {
+  const db = getDb();
+  if (!db || typeof db.query !== 'function') return { categories: 0, products: 0 };
+
+  const cats = storeId
+    ? db.query('SELECT * FROM categories WHERE store_id = ?', [storeId])
+    : db.query('SELECT * FROM categories');
+  const prods = storeId
+    ? db.query('SELECT * FROM products WHERE store_id = ?', [storeId])
+    : db.query('SELECT * FROM products');
+
+  if (cats.length > 0) {
+    const catCol = await getCategoriesCollection();
+    await catCol.bulkWrite(
+      cats.map((c) => ({
+        updateOne: {
+          filter: { id: c.id },
+          update: {
+            $set: {
+              id: c.id,
+              store_id: c.store_id,
+              name: c.name,
+              description: c.description || '',
+              is_active: c.is_active ? 1 : 0,
+              created_at: c.created_at || new Date().toISOString()
+            }
+          },
+          upsert: true
+        }
+      })),
+      { ordered: false }
+    );
+  }
+
+  if (prods.length > 0) {
+    const prodCol = await getProductsCollection();
+    await prodCol.bulkWrite(
+      prods.map((p) => ({
+        updateOne: {
+          filter: { id: p.id },
+          update: {
+            $set: {
+              id: p.id,
+              store_id: p.store_id,
+              category_id: p.category_id || null,
+              supplier_id: p.supplier_id || null,
+              name: p.name,
+              sku: p.sku || null,
+              barcode: p.barcode || null,
+              brand: p.brand || null,
+              unit: p.unit || 'PCS',
+              purchase_cost: Number(p.purchase_cost) || 0,
+              selling_price: Number(p.selling_price) || 0,
+              mrp: Number(p.mrp) || 0,
+              stock_quantity: Number(p.stock_quantity) || 0,
+              reorder_threshold: Number(p.reorder_threshold) || 10,
+              hsn_code: p.hsn_code || '2106',
+              tax_rate: Number(p.tax_rate) || 0,
+              is_loose_weight: p.is_loose_weight ? 1 : 0,
+              expiry_date: p.expiry_date || null,
+              is_active: p.is_active ? 1 : 0,
+              created_at: p.created_at || new Date().toISOString(),
+              updated_at: p.updated_at || new Date().toISOString()
+            }
+          },
+          upsert: true
+        }
+      })),
+      { ordered: false }
+    );
+  }
+
+  return { categories: cats.length, products: prods.length };
+}
+
+export async function ensureStoreCatalogHydrated(storeId) {
+  if (!storeId || hydratedCatalogStores.has(storeId)) return;
+
+  const db = getDb();
+  if (!db || typeof db.get !== 'function') return;
+
+  const existingCount = db.get('SELECT COUNT(*) as count FROM products WHERE store_id = ?', [storeId])?.count || 0;
+  if (existingCount > 0) {
+    hydratedCatalogStores.add(storeId);
+    return;
+  }
+
+  try {
+    const catCol = await getCategoriesCollection();
+    const prodCol = await getProductsCollection();
+    const [mongoCats, mongoProds] = await Promise.all([
+      catCol.find({ store_id: storeId }).toArray(),
+      prodCol.find({ store_id: storeId }).toArray()
+    ]);
+
+    if (mongoCats.length > 0 || mongoProds.length > 0) {
+      // Ensure store row exists so SQLite FKs never fail
+      const storeRow = db.get('SELECT id FROM stores WHERE id = ?', [storeId]);
+      if (!storeRow) {
+        syncStoreToSqlite({ id: storeId, name: 'Kirana Store', slug: `store-${storeId}` }, null);
+      }
+
+      db.transaction((tx) => {
+        for (const c of mongoCats) {
+          tx.run(
+            `INSERT INTO categories (id, store_id, name, description, is_active)
+             VALUES (?, ?, ?, ?, ?)
+             ON CONFLICT(id) DO UPDATE SET
+               name = excluded.name,
+               description = excluded.description,
+               is_active = excluded.is_active`,
+            [c.id, storeId, c.name, c.description || '', c.is_active ? 1 : 0]
+          );
+        }
+
+        for (const p of mongoProds) {
+          tx.run(
+            `INSERT INTO products (
+              id, store_id, category_id, supplier_id, name, sku, barcode, brand, unit,
+              purchase_cost, selling_price, mrp, stock_quantity, reorder_threshold,
+              hsn_code, tax_rate, is_loose_weight, expiry_date, is_active
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(id) DO UPDATE SET
+              category_id = excluded.category_id,
+              name = excluded.name,
+              sku = excluded.sku,
+              barcode = excluded.barcode,
+              brand = excluded.brand,
+              unit = excluded.unit,
+              purchase_cost = excluded.purchase_cost,
+              selling_price = excluded.selling_price,
+              mrp = excluded.mrp,
+              stock_quantity = excluded.stock_quantity,
+              reorder_threshold = excluded.reorder_threshold,
+              hsn_code = excluded.hsn_code,
+              tax_rate = excluded.tax_rate,
+              is_loose_weight = excluded.is_loose_weight,
+              expiry_date = excluded.expiry_date,
+              is_active = excluded.is_active,
+              updated_at = CURRENT_TIMESTAMP`,
+            [
+              p.id,
+              storeId,
+              p.category_id || null,
+              null,
+              p.name,
+              p.sku || null,
+              p.barcode || null,
+              p.brand || null,
+              p.unit || 'PCS',
+              Number(p.purchase_cost) || 0,
+              Number(p.selling_price) || 0,
+              Number(p.mrp) || 0,
+              Number(p.stock_quantity) || 0,
+              Number(p.reorder_threshold) || 10,
+              p.hsn_code || '2106',
+              Number(p.tax_rate) || 0,
+              p.is_loose_weight ? 1 : 0,
+              p.expiry_date || null,
+              p.is_active !== undefined ? (p.is_active ? 1 : 0) : 1
+            ]
+          );
+        }
+      });
+      console.log(`[KiranaOS Mongo] Hydrated ${mongoCats.length} categories & ${mongoProds.length} products into SQLite for ${storeId}`);
+    }
+    hydratedCatalogStores.add(storeId);
+  } catch (err) {
+    console.warn('[KiranaOS Mongo] Catalog hydration warning:', err.message);
+  }
+}

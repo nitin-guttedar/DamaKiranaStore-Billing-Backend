@@ -25,6 +25,7 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 import { seedDatabase, ensureDefaultMongoCredentials } from './db/seed.js';
+import { syncLocalCatalogToMongo } from './db/mongo.js';
 
 // Initialize database schema and ensure initial demo dataset exists
 try {
@@ -38,6 +39,9 @@ try {
     } else {
       // Ensure cloud MongoDB credentials cluster is synced with default credentials
       ensureDefaultMongoCredentials().catch(e => console.warn('[KiranaOS Mongo Sync]:', e.message));
+    }
+    if (!process.env.VERCEL) {
+      syncLocalCatalogToMongo().catch(e => console.warn('[KiranaOS Mongo Catalog Sync]:', e.message));
     }
   }
 } catch (err) {
@@ -102,7 +106,7 @@ app.use(errorHandler);
 
 // Start Server if not running in serverless environment (e.g. Vercel)
 if (!process.env.VERCEL) {
-  app.listen(config.port, '0.0.0.0', () => {
+  app.listen(config.port, () => {
     console.log(`=======================================================`);
     console.log(`  KiranaOS Backend Engine is running!`);
     console.log(`  Local URL:   http://localhost:${config.port}`);
