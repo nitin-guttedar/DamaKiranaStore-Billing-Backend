@@ -153,7 +153,7 @@ export async function createStore(req, res) {
         ownerPhone || null,
         ownerEmail.toLowerCase().trim(),
         address || null,
-        city || 'Bengaluru',
+        city ? city.trim() : '',
         state,
         pincode || null,
         gstin || null
@@ -237,7 +237,7 @@ export async function createStore(req, res) {
         phone: ownerPhone || null,
         email: normalizedEmail,
         address: address || null,
-        city: city || 'Bengaluru',
+        city: city ? city.trim() : '',
         state,
         pincode: pincode || null,
         gstin: gstin || null,

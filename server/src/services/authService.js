@@ -7,7 +7,9 @@ import {
   findMongoUserByEmail,
   findMongoUserById,
   updateMongoPassword,
-  syncUserToSqlite
+  syncUserToSqlite,
+  syncStoreToSqlite,
+  formatStoreForClient
 } from '../db/mongo.js';
 import { LicenseService } from './licenseService.js';
 
@@ -84,8 +86,11 @@ export class AuthService {
       throw new Error('Invalid email or password');
     }
 
-    // Mirror credential record to local SQLite so local FKs (sales, shifts) and bill printing succeed
+    // Mirror credential and store record to local SQLite so local FKs (sales, shifts) and bill printing succeed
     if (fromMongo) {
+      if (user.store_data) {
+        syncStoreToSqlite(user.store_data, user.subscription_data, user.settings_data || null);
+      }
       syncUserToSqlite(user);
     }
 
@@ -99,13 +104,18 @@ export class AuthService {
 
     const token = this.generateToken(user);
 
-    // Fetch store info if available from local disk storage or MongoDB user doc
+    // Fetch store and settings info if available from local SQLite or MongoDB user doc
     let store = null;
+    let settings = null;
     let subscription = null;
     if (user.store_id) {
       store = db.get('SELECT * FROM stores WHERE id = ?', [user.store_id]);
+      settings = db.get('SELECT * FROM store_settings WHERE store_id = ?', [user.store_id]);
       if (!store && user.store_data) {
         store = user.store_data;
+      }
+      if (!settings && user.settings_data) {
+        settings = user.settings_data;
       }
 
       subscription = LicenseService.getStoreSubscriptionStatus(user.store_id);
@@ -137,13 +147,8 @@ export class AuthService {
         storeId: user.store_id,
         mustChangePassword: Boolean(user.must_change_password)
       },
-      store: store ? {
-        id: store.id,
-        name: store.name,
-        slug: store.slug,
-        status: store.status,
-        gstin: store.gstin || null
-      } : null,
+      store: formatStoreForClient(store, settings),
+      settings,
       subscription
     };
   }

@@ -42,7 +42,7 @@ export function runMigrations() {
       upi_id TEXT DEFAULT '',
       upi_name TEXT DEFAULT '',
       currency_symbol TEXT DEFAULT '₹',
-      terms_and_conditions TEXT DEFAULT 'Goods once sold cannot be returned without receipt within 3 days.',
+      terms_and_conditions TEXT DEFAULT '',
       created_at TEXT DEFAULT CURRENT_TIMESTAMP,
       updated_at TEXT DEFAULT CURRENT_TIMESTAMP,
       FOREIGN KEY (store_id) REFERENCES stores(id) ON DELETE CASCADE

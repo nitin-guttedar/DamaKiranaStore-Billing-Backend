@@ -70,7 +70,9 @@ export class PosService {
       const settings = tx.get('SELECT * FROM store_settings WHERE store_id = ?', [storeId]) || {
         invoice_prefix: 'INV',
         next_invoice_number: 1,
-        enable_gst: 1
+        enable_gst: 1,
+        receipt_printer_type: '58mm',
+        terms_and_conditions: ''
       };
 
       // Generate invoice number

@@ -1,10 +1,13 @@
 import { PosService } from '../services/posService.js';
 import { getDb } from '../db/index.js';
+import { ensureStoreCatalogHydrated, ensureStoreSettingsHydrated } from '../db/mongo.js';
 
-export function checkout(req, res) {
+export async function checkout(req, res) {
   try {
     const storeId = req.user.storeId;
     const cashierId = req.user.userId;
+    await ensureStoreSettingsHydrated(storeId);
+    await ensureStoreCatalogHydrated(storeId);
     const {
       items,
       payments,

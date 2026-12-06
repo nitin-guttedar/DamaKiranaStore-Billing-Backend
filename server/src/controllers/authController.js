@@ -1,7 +1,7 @@
 import { AuthService } from '../services/authService.js';
 import { getDb } from '../db/index.js';
 import { LicenseService } from '../services/licenseService.js';
-import { findMongoUserById, syncUserToSqlite, syncStoreToSqlite } from '../db/mongo.js';
+import { findMongoUserById, syncUserToSqlite, syncStoreToSqlite, formatStoreForClient } from '../db/mongo.js';
 
 export async function login(req, res, next) {
   try {
@@ -23,6 +23,7 @@ export async function login(req, res, next) {
       token: result.token,
       user: result.user,
       store: result.store,
+      settings: result.settings || null,
       subscription
     });
   } catch (err) {
@@ -40,7 +41,7 @@ export async function me(req, res) {
     if (mongoUser) {
       user = mongoUser;
       if (mongoUser.store_data) {
-        syncStoreToSqlite(mongoUser.store_data, mongoUser.subscription_data);
+        syncStoreToSqlite(mongoUser.store_data, mongoUser.subscription_data, mongoUser.settings_data || null);
       }
       syncUserToSqlite(mongoUser);
     }
@@ -61,13 +62,18 @@ export async function me(req, res) {
   }
 
   let store = null;
+  let settings = null;
   let subscription = null;
   const storeId = user.store_id || user.storeId;
 
   if (storeId) {
     store = db.get('SELECT * FROM stores WHERE id = ?', [storeId]);
+    settings = db.get('SELECT * FROM store_settings WHERE store_id = ?', [storeId]);
     if (!store && user.store_data) {
       store = user.store_data;
+    }
+    if (!settings && user.settings_data) {
+      settings = user.settings_data;
     }
 
     subscription = LicenseService.getStoreSubscriptionStatus(storeId);
@@ -100,7 +106,8 @@ export async function me(req, res) {
       storeId,
       mustChangePassword: Boolean(user.must_change_password)
     },
-    store,
+    store: formatStoreForClient(store, settings),
+    settings,
     subscription
   });
 }

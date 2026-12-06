@@ -59,45 +59,166 @@ export async function getUsersCollection() {
   return col;
 }
 
+function toEpochMs(val) {
+  if (!val) return 0;
+  if (val instanceof Date) return val.getTime();
+  const s = String(val).trim();
+  const iso = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/.test(s)
+    ? `${s.replace(' ', 'T')}Z`
+    : s;
+  const ms = Date.parse(iso);
+  return Number.isNaN(ms) ? 0 : ms;
+}
+
+export function buildMongoStoreAndSettings(storeRow, settingsRow) {
+  if (!storeRow || !storeRow.id) return { store_data: null, settings_data: null };
+  const store_data = {
+    id: storeRow.id,
+    name: storeRow.name || 'Kirana Store',
+    slug: storeRow.slug || `store-${storeRow.id}`,
+    phone: storeRow.phone || '',
+    email: storeRow.email || '',
+    address: storeRow.address || '',
+    city: storeRow.city || '',
+    state: storeRow.state || '',
+    pincode: storeRow.pincode || '',
+    gstin: storeRow.gstin || '',
+    status: storeRow.status || 'ACTIVE',
+    updated_at: storeRow.updated_at || new Date().toISOString()
+  };
+
+  const settings_data = settingsRow ? {
+    id: settingsRow.id || `set_${storeRow.id}`,
+    store_id: storeRow.id,
+    invoice_prefix: settingsRow.invoice_prefix || 'INV',
+    next_invoice_number: Number(settingsRow.next_invoice_number) || 1,
+    receipt_printer_type: settingsRow.receipt_printer_type || '58mm',
+    enable_gst: settingsRow.enable_gst !== undefined ? (settingsRow.enable_gst ? 1 : 0) : 1,
+    default_tax_rate: Number(settingsRow.default_tax_rate ?? 5),
+    upi_id: settingsRow.upi_id || '',
+    upi_name: settingsRow.upi_name || '',
+    terms_and_conditions: settingsRow.terms_and_conditions ?? '',
+    updated_at: settingsRow.updated_at || new Date().toISOString()
+  } : null;
+
+  return { store_data, settings_data };
+}
+
+export function formatStoreForClient(storeRow, settingsRow = null) {
+  if (!storeRow) return null;
+  return {
+    id: storeRow.id,
+    name: storeRow.name,
+    slug: storeRow.slug,
+    status: storeRow.status || 'ACTIVE',
+    phone: storeRow.phone || '',
+    email: storeRow.email || '',
+    address: storeRow.address || '',
+    city: storeRow.city || '',
+    state: storeRow.state || '',
+    pincode: storeRow.pincode || '',
+    gstin: storeRow.gstin || '',
+    invoicePrefix: settingsRow?.invoice_prefix || storeRow.invoicePrefix || 'INV',
+    printerType: settingsRow?.receipt_printer_type || storeRow.printerType || storeRow.receiptPrinterType || '58mm',
+    receiptPrinterType: settingsRow?.receipt_printer_type || storeRow.receiptPrinterType || storeRow.printerType || '58mm',
+    enableGst: settingsRow ? Boolean(settingsRow.enable_gst) : true,
+    defaultTaxRate: Number(settingsRow?.default_tax_rate ?? 5),
+    upiId: settingsRow?.upi_id || storeRow.upiId || '',
+    upiName: settingsRow?.upi_name || storeRow.upiName || storeRow.name || '',
+    terms: settingsRow ? (settingsRow.terms_and_conditions ?? '') : (storeRow.terms ?? '')
+  };
+}
+
 /**
- * Ensures store and default settings exist in SQLite before user insertion
- * to satisfy SQLite FOREIGN KEY (store_id) REFERENCES stores(id).
+ * Ensures store, settings, and subscription exist in SQLite without clobbering newer local edits
  */
-export function syncStoreToSqlite(storeData, subscriptionData) {
+export function syncStoreToSqlite(storeData, subscriptionData, settingsData = null) {
   if (!storeData || !storeData.id) return;
   try {
     const db = getDb();
     if (!db || typeof db.run !== 'function') return;
 
-    db.run(
-      `INSERT INTO stores (id, name, slug, phone, email, address, city, state, pincode, gstin, status, is_active)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'ACTIVE', 1)
-       ON CONFLICT(id) DO UPDATE SET
-         name = excluded.name,
-         phone = COALESCE(excluded.phone, stores.phone),
-         email = COALESCE(excluded.email, stores.email),
-         status = 'ACTIVE',
-         updated_at = CURRENT_TIMESTAMP`,
-      [
-        storeData.id,
-        storeData.name || 'Kirana Store',
-        storeData.slug || `store-${storeData.id}`,
-        storeData.phone || null,
-        storeData.email || null,
-        storeData.address || null,
-        storeData.city || 'Bengaluru',
-        storeData.state || 'Karnataka',
-        storeData.pincode || null,
-        storeData.gstin || null
-      ]
-    );
+    const existingStore = db.get('SELECT * FROM stores WHERE id = ?', [storeData.id]);
+    const incomingStoreMs = toEpochMs(storeData.updated_at);
+    const existingStoreMs = toEpochMs(existingStore?.updated_at);
+    const shouldWriteStore =
+      !existingStore ||
+      incomingStoreMs >= existingStoreMs ||
+      (!existingStore.address && Boolean(storeData.address));
 
-    db.run(
-      `INSERT INTO store_settings (id, store_id, invoice_prefix, next_invoice_number, receipt_printer_type, enable_gst, upi_name)
-       VALUES (?, ?, 'INV', 1, '58mm', 0, ?)
-       ON CONFLICT(id) DO NOTHING`,
-      [`set_${storeData.id}`, storeData.id, storeData.name || 'Kirana Store']
-    );
+    if (shouldWriteStore) {
+      db.run(
+        `INSERT INTO stores (id, name, slug, phone, email, address, city, state, pincode, gstin, status, is_active, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'ACTIVE', 1, COALESCE(?, CURRENT_TIMESTAMP))
+         ON CONFLICT(id) DO UPDATE SET
+           name = excluded.name,
+           phone = COALESCE(excluded.phone, stores.phone),
+           email = COALESCE(excluded.email, stores.email),
+           address = COALESCE(excluded.address, stores.address),
+           city = COALESCE(excluded.city, stores.city),
+           state = COALESCE(excluded.state, stores.state),
+           pincode = COALESCE(excluded.pincode, stores.pincode),
+           gstin = COALESCE(excluded.gstin, stores.gstin),
+           status = 'ACTIVE',
+           updated_at = COALESCE(excluded.updated_at, CURRENT_TIMESTAMP)`,
+        [
+          storeData.id,
+          storeData.name || 'Kirana Store',
+          storeData.slug || `store-${storeData.id}`,
+          storeData.phone !== undefined ? storeData.phone : null,
+          storeData.email !== undefined ? storeData.email : null,
+          storeData.address !== undefined ? storeData.address : null,
+          storeData.city !== undefined ? storeData.city : null,
+          storeData.state !== undefined ? storeData.state : null,
+          storeData.pincode !== undefined ? storeData.pincode : null,
+          storeData.gstin !== undefined ? storeData.gstin : null,
+          storeData.updated_at || null
+        ]
+      );
+    }
+
+    const existingSettings = db.get('SELECT * FROM store_settings WHERE store_id = ?', [storeData.id]);
+    if (settingsData) {
+      const incomingSettingsMs = toEpochMs(settingsData.updated_at);
+      const existingSettingsMs = toEpochMs(existingSettings?.updated_at);
+      if (!existingSettings || incomingSettingsMs >= existingSettingsMs) {
+        db.run(
+          `INSERT INTO store_settings (
+            id, store_id, invoice_prefix, next_invoice_number, receipt_printer_type,
+            enable_gst, default_tax_rate, upi_id, upi_name, terms_and_conditions, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, COALESCE(?, CURRENT_TIMESTAMP))
+          ON CONFLICT(store_id) DO UPDATE SET
+            invoice_prefix = excluded.invoice_prefix,
+            receipt_printer_type = excluded.receipt_printer_type,
+            enable_gst = excluded.enable_gst,
+            default_tax_rate = excluded.default_tax_rate,
+            upi_id = excluded.upi_id,
+            upi_name = excluded.upi_name,
+            terms_and_conditions = excluded.terms_and_conditions,
+            updated_at = COALESCE(excluded.updated_at, CURRENT_TIMESTAMP)`,
+          [
+            settingsData.id || `set_${storeData.id}`,
+            storeData.id,
+            settingsData.invoice_prefix || 'INV',
+            Number(settingsData.next_invoice_number) || 1,
+            settingsData.receipt_printer_type || '58mm',
+            settingsData.enable_gst !== undefined ? (settingsData.enable_gst ? 1 : 0) : 1,
+            Number(settingsData.default_tax_rate ?? 5.0),
+            settingsData.upi_id ?? '',
+            settingsData.upi_name ?? (storeData.name || ''),
+            settingsData.terms_and_conditions ?? '',
+            settingsData.updated_at || null
+          ]
+        );
+      }
+    } else if (!existingSettings) {
+      db.run(
+        `INSERT INTO store_settings (id, store_id, invoice_prefix, next_invoice_number, receipt_printer_type, enable_gst, upi_name, terms_and_conditions)
+         VALUES (?, ?, 'INV', 1, '58mm', 0, ?, '')
+         ON CONFLICT(store_id) DO NOTHING`,
+        [`set_${storeData.id}`, storeData.id, storeData.name || 'Kirana Store']
+      );
+    }
 
     const planId = subscriptionData?.plan_id || 'plan_annual';
     const startsAt = subscriptionData?.starts_at || new Date().toISOString();
@@ -127,19 +248,16 @@ export function syncUserToSqlite(userDoc) {
     const db = getDb();
     if (!db || typeof db.run !== 'function') return;
 
-    // 1. If user has store_id, ensure store exists in SQLite first
+    // 1. If user has store_id, ensure store and settings are synced safely in SQLite
     if (userDoc.store_id) {
-      const existingStore = db.get('SELECT id FROM stores WHERE id = ?', [userDoc.store_id]);
-      if (!existingStore) {
-        const storeData = userDoc.store_data || {
-          id: userDoc.store_id,
-          name: `${userDoc.full_name || 'Owner'}'s Store`,
-          slug: `store-${userDoc.store_id}`,
-          phone: userDoc.phone,
-          email: userDoc.email
-        };
-        syncStoreToSqlite(storeData, userDoc.subscription_data);
-      }
+      const storeData = userDoc.store_data || {
+        id: userDoc.store_id,
+        name: `${userDoc.full_name || 'Owner'}'s Store`,
+        slug: `store-${userDoc.store_id}`,
+        phone: userDoc.phone,
+        email: userDoc.email
+      };
+      syncStoreToSqlite(storeData, userDoc.subscription_data, userDoc.settings_data || null);
     }
 
     // 2. Insert or update user record
@@ -308,6 +426,39 @@ export async function seedMongoCredentials(seedUsers = []) {
 }
 
 const hydratedCatalogStores = new Set();
+const hydratedSettingsStores = new Set();
+
+export async function syncStoreSettingsToMongo(storeId, storeRow, settingsRow) {
+  if (!storeId || !storeRow) return;
+  const col = await getUsersCollection();
+  const { store_data, settings_data } = buildMongoStoreAndSettings(storeRow, settingsRow);
+  const updateFields = { updated_at: new Date() };
+  if (store_data) updateFields.store_data = store_data;
+  if (settings_data) updateFields.settings_data = settings_data;
+
+  await col.updateMany({ store_id: storeId }, { $set: updateFields });
+  hydratedSettingsStores.add(storeId);
+}
+
+export async function ensureStoreSettingsHydrated(storeId, { force = false } = {}) {
+  if (!storeId || (!force && hydratedSettingsStores.has(storeId))) return;
+
+  const db = getDb();
+  if (!db || typeof db.get !== 'function') return;
+
+  try {
+    const col = await getUsersCollection();
+    const doc =
+      (await col.findOne({ store_id: storeId, settings_data: { $ne: null } })) ||
+      (await col.findOne({ store_id: storeId, store_data: { $ne: null } }));
+    if (doc?.store_data) {
+      syncStoreToSqlite(doc.store_data, doc.subscription_data, doc.settings_data || null);
+    }
+    hydratedSettingsStores.add(storeId);
+  } catch (err) {
+    console.warn('[KiranaOS Mongo] Store settings hydration warning:', err.message);
+  }
+}
 
 export async function getCategoriesCollection() {
   const db = await getMongoDb();
@@ -454,6 +605,14 @@ export async function syncLocalCatalogToMongo(storeId = null) {
     );
   }
 
+  const storesList = storeId
+    ? db.query('SELECT * FROM stores WHERE id = ?', [storeId])
+    : db.query('SELECT * FROM stores');
+  for (const s of storesList) {
+    const settingsRow = db.get('SELECT * FROM store_settings WHERE store_id = ?', [s.id]);
+    await syncStoreSettingsToMongo(s.id, s, settingsRow);
+  }
+
   return { categories: cats.length, products: prods.length };
 }
 
@@ -478,6 +637,7 @@ export async function ensureStoreCatalogHydrated(storeId) {
     ]);
 
     if (mongoCats.length > 0 || mongoProds.length > 0) {
+      await ensureStoreSettingsHydrated(storeId);
       const storeRow = db.get('SELECT id FROM stores WHERE id = ?', [storeId]);
       if (!storeRow) {
         syncStoreToSqlite({ id: storeId, name: 'Kirana Store', slug: `store-${storeId}` }, null);

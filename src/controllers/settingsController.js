@@ -1,11 +1,13 @@
 import fs from 'fs';
-import path from 'path';
 import { getDb } from '../db/index.js';
 import { config } from '../config/index.js';
+import { ensureStoreSettingsHydrated, syncStoreSettingsToMongo } from '../db/mongo.js';
 
-export function getSettings(req, res) {
+export async function getSettings(req, res) {
   const storeId = req.user.storeId;
   const db = getDb();
+
+  await ensureStoreSettingsHydrated(storeId);
 
   const store = db.get('SELECT * FROM stores WHERE id = ?', [storeId]);
   const settings = db.get('SELECT * FROM store_settings WHERE store_id = ?', [storeId]);
@@ -27,7 +29,7 @@ export function getSettings(req, res) {
   });
 }
 
-export function updateSettings(req, res) {
+export async function updateSettings(req, res) {
   const storeId = req.user.storeId;
   const {
     storeName,
@@ -49,44 +51,74 @@ export function updateSettings(req, res) {
 
   const db = getDb();
 
+  await ensureStoreSettingsHydrated(storeId);
+
   db.transaction((tx) => {
-    tx.run(
-      `UPDATE stores SET
-        name = COALESCE(?, name),
-        phone = COALESCE(?, phone),
-        email = COALESCE(?, email),
-        address = COALESCE(?, address),
-        city = COALESCE(?, city),
-        state = COALESCE(?, state),
-        pincode = COALESCE(?, pincode),
-        gstin = COALESCE(?, gstin),
-        updated_at = CURRENT_TIMESTAMP
-      WHERE id = ?`,
-      [
-        storeName !== undefined ? storeName.trim() : null,
-        phone !== undefined ? phone.trim() : null,
-        email !== undefined ? email.trim() : null,
-        address !== undefined ? address.trim() : null,
-        city !== undefined ? city.trim() : null,
-        state !== undefined ? state.trim() : null,
-        pincode !== undefined ? pincode.trim() : null,
-        gstin !== undefined ? gstin.trim() : null,
-        storeId
-      ]
-    );
+    const existingStore = tx.get('SELECT id, name FROM stores WHERE id = ?', [storeId]);
+    if (!existingStore) {
+      tx.run(
+        `INSERT INTO stores (id, name, slug, phone, email, address, city, state, pincode, gstin, status, is_active, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'ACTIVE', 1, CURRENT_TIMESTAMP)`,
+        [
+          storeId,
+          storeName !== undefined && storeName.trim() ? storeName.trim() : 'Kirana Store',
+          `store-${storeId}`,
+          phone !== undefined ? phone.trim() : null,
+          email !== undefined ? email.trim() : null,
+          address !== undefined ? address.trim() : null,
+          city !== undefined ? city.trim() : null,
+          state !== undefined ? state.trim() : null,
+          pincode !== undefined ? pincode.trim() : null,
+          gstin !== undefined ? gstin.trim() : null
+        ]
+      );
+    } else {
+      tx.run(
+        `UPDATE stores SET
+          name = COALESCE(?, name),
+          phone = COALESCE(?, phone),
+          email = COALESCE(?, email),
+          address = COALESCE(?, address),
+          city = COALESCE(?, city),
+          state = COALESCE(?, state),
+          pincode = COALESCE(?, pincode),
+          gstin = COALESCE(?, gstin),
+          updated_at = CURRENT_TIMESTAMP
+        WHERE id = ?`,
+        [
+          storeName !== undefined ? storeName.trim() : null,
+          phone !== undefined ? phone.trim() : null,
+          email !== undefined ? email.trim() : null,
+          address !== undefined ? address.trim() : null,
+          city !== undefined ? city.trim() : null,
+          state !== undefined ? state.trim() : null,
+          pincode !== undefined ? pincode.trim() : null,
+          gstin !== undefined ? gstin.trim() : null,
+          storeId
+        ]
+      );
+    }
 
     tx.run(
-      `UPDATE store_settings SET
-        invoice_prefix = COALESCE(?, invoice_prefix),
-        receipt_printer_type = COALESCE(?, receipt_printer_type),
-        enable_gst = COALESCE(?, enable_gst),
-        default_tax_rate = COALESCE(?, default_tax_rate),
-        upi_id = COALESCE(?, upi_id),
-        upi_name = COALESCE(?, upi_name),
-        terms_and_conditions = COALESCE(?, terms_and_conditions),
-        updated_at = CURRENT_TIMESTAMP
-      WHERE store_id = ?`,
+      `INSERT INTO store_settings (
+        id, store_id, invoice_prefix, next_invoice_number, receipt_printer_type,
+        enable_gst, default_tax_rate, upi_id, upi_name, terms_and_conditions, updated_at
+      ) VALUES (
+        ?, ?, COALESCE(?, 'INV'), 1, COALESCE(?, '58mm'),
+        COALESCE(?, 1), COALESCE(?, 5.0), COALESCE(?, ''), COALESCE(?, ''), COALESCE(?, ''), CURRENT_TIMESTAMP
+      )
+      ON CONFLICT(store_id) DO UPDATE SET
+        invoice_prefix = COALESCE(?, store_settings.invoice_prefix),
+        receipt_printer_type = COALESCE(?, store_settings.receipt_printer_type),
+        enable_gst = COALESCE(?, store_settings.enable_gst),
+        default_tax_rate = COALESCE(?, store_settings.default_tax_rate),
+        upi_id = COALESCE(?, store_settings.upi_id),
+        upi_name = COALESCE(?, store_settings.upi_name),
+        terms_and_conditions = COALESCE(?, store_settings.terms_and_conditions),
+        updated_at = CURRENT_TIMESTAMP`,
       [
+        `set_${storeId}`,
+        storeId,
         invoicePrefix !== undefined ? invoicePrefix.trim() : null,
         receiptPrinterType !== undefined ? receiptPrinterType : null,
         enableGst !== undefined ? (enableGst ? 1 : 0) : null,
@@ -94,13 +126,26 @@ export function updateSettings(req, res) {
         upiId !== undefined ? upiId.trim() : null,
         upiName !== undefined ? upiName.trim() : null,
         termsAndConditions !== undefined ? termsAndConditions.trim() : null,
-        storeId
+        invoicePrefix !== undefined ? invoicePrefix.trim() : null,
+        receiptPrinterType !== undefined ? receiptPrinterType : null,
+        enableGst !== undefined ? (enableGst ? 1 : 0) : null,
+        defaultTaxRate !== undefined ? parseFloat(defaultTaxRate) : null,
+        upiId !== undefined ? upiId.trim() : null,
+        upiName !== undefined ? upiName.trim() : null,
+        termsAndConditions !== undefined ? termsAndConditions.trim() : null
       ]
     );
   });
 
   const updatedStore = db.get('SELECT * FROM stores WHERE id = ?', [storeId]);
   const updatedSettings = db.get('SELECT * FROM store_settings WHERE store_id = ?', [storeId]);
+
+  // Persist to MongoDB Atlas (users.store_data & users.settings_data) without failing offline writes
+  try {
+    await syncStoreSettingsToMongo(storeId, updatedStore, updatedSettings);
+  } catch (err) {
+    console.warn('[KiranaOS Settings] MongoDB sync warning (saved locally in SQLite):', err.message);
+  }
 
   res.json({ success: true, store: updatedStore, settings: updatedSettings });
 }
