@@ -450,6 +450,75 @@ export async function seedMongoCredentials(seedUsers = []) {
 const hydratedCatalogStores = new Set();
 const hydratedSettingsStores = new Set();
 const hydratingSettingsPromises = new Map();
+const hydratedUsers = new Set();
+const hydratingUserPromises = new Map();
+
+export async function ensureUserHydratedInSqlite(tokenUser, storeId = null) {
+  const userId = tokenUser?.userId || tokenUser?.id;
+  if (!userId) return;
+
+  const db = getDb();
+  if (!db || typeof db.get !== 'function') return;
+
+  const existing = db.get('SELECT id FROM users WHERE id = ?', [userId]);
+  if (existing) {
+    hydratedUsers.add(userId);
+    return;
+  }
+
+  if (!hydratedUsers.has(userId)) {
+    if (hydratingUserPromises.has(userId)) {
+      await hydratingUserPromises.get(userId);
+    } else {
+      const run = (async () => {
+        try {
+          const mongoUser = await findMongoUserById(userId);
+          if (mongoUser) {
+            syncUserToSqlite(mongoUser);
+          }
+          hydratedUsers.add(userId);
+        } catch (err) {
+          console.warn('[KiranaOS Mongo] User hydration warning:', err.message);
+        } finally {
+          hydratingUserPromises.delete(userId);
+        }
+      })();
+      hydratingUserPromises.set(userId, run);
+      await run;
+    }
+  }
+
+  // Offline / fallback guarantee so SQLite FOREIGN KEY (cashier_id -> users.id) never fails
+  const stillMissing = db.get('SELECT id FROM users WHERE id = ?', [userId]);
+  if (!stillMissing) {
+    const resolvedStoreId = storeId || tokenUser?.storeId || null;
+    if (resolvedStoreId) {
+      const storeRow = db.get('SELECT id FROM stores WHERE id = ?', [resolvedStoreId]);
+      if (!storeRow) {
+        syncStoreToSqlite({
+          id: resolvedStoreId,
+          name: 'Kirana Store',
+          slug: `store-${resolvedStoreId}`,
+          updated_at: '1970-01-01 00:00:00'
+        }, null);
+      }
+    }
+    const rawEmail = (tokenUser?.email || `${userId}@session.local`).toLowerCase().trim();
+    const emailTaken = db.get('SELECT id FROM users WHERE LOWER(email) = ?', [rawEmail]);
+    const safeEmail = emailTaken ? `${userId}@session.local` : rawEmail;
+    db.run(
+      `INSERT OR IGNORE INTO users (id, store_id, email, password_hash, full_name, role, is_active, must_change_password)
+       VALUES (?, ?, ?, 'token-session', ?, ?, 1, 0)`,
+      [
+        userId,
+        resolvedStoreId,
+        safeEmail,
+        tokenUser?.fullName || 'Store Staff',
+        tokenUser?.role || 'STORE_OWNER'
+      ]
+    );
+  }
+}
 
 export async function syncStoreSettingsToMongo(storeId, storeRow, settingsRow) {
   if (!storeId || !storeRow) return;

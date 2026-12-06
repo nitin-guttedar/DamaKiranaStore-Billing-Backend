@@ -14,8 +14,10 @@ export class PosService {
   static checkoutSale({
     storeId,
     cashierId,
+    cashierInfo = null,
     customerId,
-    items, // [{ productId, quantity, sellingPrice, discountAmount, customPrice }]
+    customerSnapshot = null,
+    items, // [{ productId, quantity, sellingPrice, discountAmount, customPrice, productSnapshot }]
     payments, // [{ method: 'CASH'|'UPI'|'CARD'|'BANK_TRANSFER'|'CREDIT', amount, referenceId }]
     discountAmount = 0,
     discountPercent = 0,
@@ -35,6 +37,35 @@ export class PosService {
     const db = getDb();
 
     return db.transaction((tx) => {
+      // Ensure store and cashier rows exist in SQLite so sales/payments FKs never fail on cold containers
+      const existingStoreRow = tx.get('SELECT id FROM stores WHERE id = ?', [storeId]);
+      if (!existingStoreRow) {
+        tx.run(
+          `INSERT OR IGNORE INTO stores (id, name, slug, status, is_active, updated_at)
+           VALUES (?, 'Kirana Store', ?, 'ACTIVE', 1, '1970-01-01 00:00:00')`,
+          [storeId, `store-${storeId}`]
+        );
+      }
+
+      if (cashierId) {
+        const existingCashierRow = tx.get('SELECT id FROM users WHERE id = ?', [cashierId]);
+        if (!existingCashierRow) {
+          const rawEmail = (cashierInfo?.email || `${cashierId}@session.local`).toLowerCase().trim();
+          const emailTaken = tx.get('SELECT id FROM users WHERE LOWER(email) = ?', [rawEmail]);
+          tx.run(
+            `INSERT OR IGNORE INTO users (id, store_id, email, password_hash, full_name, role, is_active, must_change_password)
+             VALUES (?, ?, ?, 'token-session', ?, ?, 1, 0)`,
+            [
+              cashierId,
+              storeId,
+              emailTaken ? `${cashierId}@session.local` : rawEmail,
+              cashierInfo?.fullName || 'Store Staff',
+              cashierInfo?.role || 'STORE_OWNER'
+            ]
+          );
+        }
+      }
+
       // Idempotency check: if clientSaleId is already recorded, return existing sale
       if (clientSaleId) {
         const existing = tx.get('SELECT * FROM sales WHERE id = ? AND store_id = ?', [clientSaleId, storeId]);
@@ -105,10 +136,40 @@ export class PosService {
       const stockUpdates = [];
 
       for (const item of items) {
-        const product = tx.get('SELECT * FROM products WHERE id = ? AND store_id = ?', [
+        let product = tx.get('SELECT * FROM products WHERE id = ? AND store_id = ?', [
           item.productId,
           storeId
         ]);
+
+        if (!product && item.productSnapshot?.name) {
+          const snap = item.productSnapshot;
+          tx.run(
+            `INSERT OR IGNORE INTO products (
+              id, store_id, category_id, supplier_id, name, sku, barcode, brand, unit,
+              purchase_cost, selling_price, mrp, stock_quantity, reorder_threshold, hsn_code, tax_rate, is_loose_weight, is_active
+            ) VALUES (?, ?, NULL, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, 10, ?, ?, ?, 1)`,
+            [
+              item.productId,
+              storeId,
+              snap.name,
+              snap.sku || null,
+              snap.barcode || null,
+              snap.brand || null,
+              snap.unit || 'PCS',
+              Number(snap.purchaseCost ?? snap.purchase_cost) || 0,
+              Number(snap.sellingPrice ?? snap.selling_price ?? item.sellingPrice) || 0,
+              Number(snap.mrp ?? snap.sellingPrice ?? item.sellingPrice) || 0,
+              Number(snap.stockQuantity ?? snap.stock_quantity) || 0,
+              snap.hsnCode || snap.hsn_code || '2106',
+              Number(snap.taxRate ?? snap.tax_rate) || 0,
+              snap.isLooseWeight || snap.is_loose_weight ? 1 : 0
+            ]
+          );
+          product = tx.get('SELECT * FROM products WHERE id = ? AND store_id = ?', [
+            item.productId,
+            storeId
+          ]);
+        }
 
         if (!product) {
           throw new Error(`Product not found or invalid: ${item.productId}`);
@@ -195,14 +256,38 @@ export class PosService {
         );
       }
 
-      // If credit is used, check customer credit limit
+      // Resolve customer safely (for all payment modes) to prevent FK failure on cold containers
       let customer = null;
+      let resolvedCustomerId = null;
+      if (customerId) {
+        customer = tx.get('SELECT * FROM customers WHERE id = ? AND store_id = ?', [customerId, storeId]);
+        if (!customer && customerSnapshot?.name) {
+          tx.run(
+            `INSERT OR IGNORE INTO customers (
+              id, store_id, name, phone, email, address, credit_limit, outstanding_balance, is_active
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1)`,
+            [
+              customerId,
+              storeId,
+              customerSnapshot.name,
+              customerSnapshot.phone || null,
+              customerSnapshot.email || null,
+              customerSnapshot.address || null,
+              Number(customerSnapshot.creditLimit ?? customerSnapshot.credit_limit ?? 5000),
+              Number(customerSnapshot.outstandingBalance ?? customerSnapshot.outstanding_balance ?? 0)
+            ]
+          );
+          customer = tx.get('SELECT * FROM customers WHERE id = ? AND store_id = ?', [customerId, storeId]);
+        }
+        resolvedCustomerId = customer ? customer.id : null;
+      }
+
+      // If credit is used, check customer credit limit
       if (creditAmount > 0) {
         if (!customerId) {
           throw new Error('Credit (Udhaar) payment requires selecting a registered customer.');
         }
 
-        customer = tx.get('SELECT * FROM customers WHERE id = ? AND store_id = ?', [customerId, storeId]);
         if (!customer) {
           throw new Error('Selected customer not found.');
         }
@@ -228,7 +313,7 @@ export class PosService {
           saleId,
           storeId,
           invoiceNumber,
-          customerId || null,
+          resolvedCustomerId,
           cashierId,
           shiftId,
           grossSubtotal,
@@ -309,7 +394,7 @@ export class PosService {
             `pay_${crypto.randomUUID()}`,
             storeId,
             saleId,
-            customerId || null,
+            resolvedCustomerId,
             p.method,
             amt,
             p.referenceId || null,

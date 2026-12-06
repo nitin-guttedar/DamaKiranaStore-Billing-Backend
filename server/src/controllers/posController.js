@@ -1,17 +1,19 @@
 import { PosService } from '../services/posService.js';
 import { getDb } from '../db/index.js';
-import { ensureStoreCatalogHydrated, ensureStoreSettingsHydrated } from '../db/mongo.js';
+import { ensureStoreCatalogHydrated, ensureStoreSettingsHydrated, ensureUserHydratedInSqlite } from '../db/mongo.js';
 
 export async function checkout(req, res) {
   try {
     const storeId = req.user.storeId;
     const cashierId = req.user.userId;
     await ensureStoreSettingsHydrated(storeId);
+    await ensureUserHydratedInSqlite(req.user, storeId);
     await ensureStoreCatalogHydrated(storeId);
     const {
       items,
       payments,
       customerId,
+      customerSnapshot,
       discountAmount,
       discountPercent,
       notes,
@@ -22,7 +24,9 @@ export async function checkout(req, res) {
     const receipt = PosService.checkoutSale({
       storeId,
       cashierId,
+      cashierInfo: req.user,
       customerId,
+      customerSnapshot,
       items,
       payments,
       discountAmount,

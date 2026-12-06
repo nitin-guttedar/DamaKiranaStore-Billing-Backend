@@ -1,7 +1,7 @@
 import jwt from 'jsonwebtoken';
 import { config } from '../config/index.js';
 import { getDb } from '../db/index.js';
-import { ensureStoreSettingsHydrated } from '../db/mongo.js';
+import { ensureStoreSettingsHydrated, ensureUserHydratedInSqlite } from '../db/mongo.js';
 
 /**
  * Ensures the store, settings, and active subscription exist in SQLite
@@ -121,9 +121,10 @@ export async function authenticate(req, res, next) {
       }
 
       req.user.storeId = resolvedStoreId;
-      // Hydrate real store profile from MongoDB before setting FK fallback (no-op once cached in warm process)
+      // Hydrate real store profile and active user from MongoDB before setting FK fallback
       await ensureStoreSettingsHydrated(resolvedStoreId);
       ensureStoreInSqlite(resolvedStoreId, req.user);
+      await ensureUserHydratedInSqlite(req.user, resolvedStoreId);
     }
 
     next();
