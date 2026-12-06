@@ -1,7 +1,7 @@
 import { AuthService } from '../services/authService.js';
 import { getDb } from '../db/index.js';
 import { LicenseService } from '../services/licenseService.js';
-import { findMongoUserById, syncUserToSqlite, syncStoreToSqlite, formatStoreForClient } from '../db/mongo.js';
+import { findMongoUserById, syncUserToSqlite, syncStoreToSqlite, ensureStoreSettingsHydrated, formatStoreForClient } from '../db/mongo.js';
 
 export async function login(req, res, next) {
   try {
@@ -67,6 +67,9 @@ export async function me(req, res) {
   const storeId = user.store_id || user.storeId;
 
   if (storeId) {
+    if (!user?.store_data) {
+      await ensureStoreSettingsHydrated(storeId);
+    }
     store = db.get('SELECT * FROM stores WHERE id = ?', [storeId]);
     settings = db.get('SELECT * FROM store_settings WHERE store_id = ?', [storeId]);
     if (!store && user.store_data) {

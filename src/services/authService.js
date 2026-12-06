@@ -100,10 +100,11 @@ export class AuthService {
       if (!store) {
         const storeData = user.store_data || {
           id: user.store_id,
-          name: `${user.full_name || 'Owner'}'s Store`,
+          name: 'Kirana Store',
           slug: `store-${user.store_id}`,
           phone: user.phone,
-          email: user.email
+          email: user.email,
+          updated_at: '1970-01-01 00:00:00'
         };
         syncStoreToSqlite(storeData, user.subscription_data, user.settings_data || null);
         store = db.get('SELECT id, status, is_active FROM stores WHERE id = ?', [user.store_id]);

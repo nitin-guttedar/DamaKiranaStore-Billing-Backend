@@ -1,10 +1,13 @@
 import jwt from 'jsonwebtoken';
 import { config } from '../config/index.js';
 import { getDb } from '../db/index.js';
+import { ensureStoreSettingsHydrated } from '../db/mongo.js';
 
 /**
  * Ensures the store, settings, and active subscription exist in SQLite
  * to satisfy FOREIGN KEY constraints (e.g. products.store_id, customers.store_id).
+ * Placeholder rows use epoch updated_at ('1970-01-01 00:00:00') so real MongoDB
+ * store settings always overwrite them without timestamp conflicts.
  */
 export function ensureStoreInSqlite(storeId, user = null) {
   if (!storeId) return;
@@ -24,23 +27,23 @@ export function ensureStoreInSqlite(storeId, user = null) {
        ON CONFLICT(id) DO NOTHING`
     );
 
-    // 2. Ensure store exists
+    // 2. Ensure store row exists for FK integrity without injecting fake name/address
     const store = db.get('SELECT id, status FROM stores WHERE id = ?', [storeId]);
-    const storeName = user?.fullName ? `${user.fullName}'s Store` : 'Kirana Retail Store';
+    const fallbackName = 'Kirana Store';
     if (!store) {
       const slug = `store-${storeId.replace(/[^a-zA-Z0-9]/g, '').slice(0, 16).toLowerCase()}`;
       db.run(
-        `INSERT INTO stores (id, name, slug, phone, email, address, city, state, pincode, status, is_active)
-         VALUES (?, ?, ?, ?, ?, 'Market Road', 'Bengaluru', 'Karnataka', '560001', 'ACTIVE', 1)
+        `INSERT INTO stores (id, name, slug, phone, email, address, city, state, pincode, status, is_active, updated_at)
+         VALUES (?, ?, ?, ?, ?, '', '', '', '', 'ACTIVE', 1, '1970-01-01 00:00:00')
          ON CONFLICT(id) DO UPDATE SET status = 'ACTIVE'`,
-        [storeId, storeName, slug, user?.phone || null, user?.email || null]
+        [storeId, fallbackName, slug, user?.phone || null, user?.email || null]
       );
 
       db.run(
-        `INSERT INTO store_settings (id, store_id, invoice_prefix, next_invoice_number, receipt_printer_type, enable_gst, upi_name)
-         VALUES (?, ?, 'INV', 1, '58mm', 0, ?)
+        `INSERT INTO store_settings (id, store_id, invoice_prefix, next_invoice_number, receipt_printer_type, enable_gst, upi_name, terms_and_conditions, updated_at)
+         VALUES (?, ?, 'INV', 1, '58mm', 0, '', '', '1970-01-01 00:00:00')
          ON CONFLICT(id) DO NOTHING`,
-        [`set_${storeId}`, storeId, storeName]
+        [`set_${storeId}`, storeId]
       );
     }
 
@@ -72,7 +75,7 @@ export function ensureStoreInSqlite(storeId, user = null) {
   }
 }
 
-export function authenticate(req, res, next) {
+export async function authenticate(req, res, next) {
   let token = null;
   const authHeader = req.headers.authorization;
   if (authHeader && authHeader.startsWith('Bearer ')) {
@@ -118,6 +121,8 @@ export function authenticate(req, res, next) {
       }
 
       req.user.storeId = resolvedStoreId;
+      // Hydrate real store profile from MongoDB before setting FK fallback (no-op once cached in warm process)
+      await ensureStoreSettingsHydrated(resolvedStoreId);
       ensureStoreInSqlite(resolvedStoreId, req.user);
     }
 

@@ -141,10 +141,23 @@ export function syncStoreToSqlite(storeData, subscriptionData, settingsData = nu
     const existingStore = db.get('SELECT * FROM stores WHERE id = ?', [storeData.id]);
     const incomingStoreMs = toEpochMs(storeData.updated_at);
     const existingStoreMs = toEpochMs(existingStore?.updated_at);
+    const isPlaceholderStore =
+      !existingStore ||
+      existingStore.updated_at === '1970-01-01 00:00:00' ||
+      (existingStore.name || '').trim() === '' ||
+      existingStore.name === 'Kirana Store' ||
+      existingStore.name === 'Kirana Retail Store' ||
+      /'s Store$/i.test(existingStore.name || '') ||
+      (existingStore.address === 'Market Road' && existingStore.pincode === '560001');
+    const isPlaceholderIncoming =
+      storeData.updated_at === '1970-01-01 00:00:00' ||
+      (storeData.name || '').trim() === '' ||
+      /'s Store$/i.test(storeData.name || '');
+
     const shouldWriteStore =
       !existingStore ||
-      incomingStoreMs >= existingStoreMs ||
-      (!existingStore.address && Boolean(storeData.address));
+      (isPlaceholderStore && !isPlaceholderIncoming) ||
+      (!isPlaceholderIncoming && incomingStoreMs >= existingStoreMs);
 
     if (shouldWriteStore) {
       db.run(
@@ -181,7 +194,11 @@ export function syncStoreToSqlite(storeData, subscriptionData, settingsData = nu
     if (settingsData) {
       const incomingSettingsMs = toEpochMs(settingsData.updated_at);
       const existingSettingsMs = toEpochMs(existingSettings?.updated_at);
-      if (!existingSettings || incomingSettingsMs >= existingSettingsMs) {
+      const isPlaceholderSettings =
+        !existingSettings ||
+        existingSettings.updated_at === '1970-01-01 00:00:00' ||
+        existingSettings.terms_and_conditions === 'Goods once sold cannot be returned without receipt within 3 days.';
+      if (isPlaceholderSettings || incomingSettingsMs >= existingSettingsMs) {
         db.run(
           `INSERT INTO store_settings (
             id, store_id, invoice_prefix, next_invoice_number, receipt_printer_type,
@@ -249,15 +266,20 @@ export function syncUserToSqlite(userDoc) {
     if (!db || typeof db.run !== 'function') return;
 
     // 1. If user has store_id, ensure store and settings are synced safely in SQLite
-    if (userDoc.store_id) {
-      const storeData = userDoc.store_data || {
-        id: userDoc.store_id,
-        name: `${userDoc.full_name || 'Owner'}'s Store`,
-        slug: `store-${userDoc.store_id}`,
-        phone: userDoc.phone,
-        email: userDoc.email
-      };
-      syncStoreToSqlite(storeData, userDoc.subscription_data, userDoc.settings_data || null);
+    if (userDoc.store_id && userDoc.store_data) {
+      syncStoreToSqlite(userDoc.store_data, userDoc.subscription_data, userDoc.settings_data || null);
+    } else if (userDoc.store_id) {
+      const existingStore = db.get('SELECT id FROM stores WHERE id = ?', [userDoc.store_id]);
+      if (!existingStore) {
+        syncStoreToSqlite({
+          id: userDoc.store_id,
+          name: 'Kirana Store',
+          slug: `store-${userDoc.store_id}`,
+          phone: userDoc.phone,
+          email: userDoc.email,
+          updated_at: '1970-01-01 00:00:00'
+        }, userDoc.subscription_data, userDoc.settings_data || null);
+      }
     }
 
     // 2. Insert or update user record
@@ -427,6 +449,7 @@ export async function seedMongoCredentials(seedUsers = []) {
 
 const hydratedCatalogStores = new Set();
 const hydratedSettingsStores = new Set();
+const hydratingSettingsPromises = new Map();
 
 export async function syncStoreSettingsToMongo(storeId, storeRow, settingsRow) {
   if (!storeId || !storeRow) return;
@@ -446,18 +469,29 @@ export async function ensureStoreSettingsHydrated(storeId, { force = false } = {
   const db = getDb();
   if (!db || typeof db.get !== 'function') return;
 
-  try {
-    const col = await getUsersCollection();
-    const doc =
-      (await col.findOne({ store_id: storeId, settings_data: { $ne: null } })) ||
-      (await col.findOne({ store_id: storeId, store_data: { $ne: null } }));
-    if (doc?.store_data) {
-      syncStoreToSqlite(doc.store_data, doc.subscription_data, doc.settings_data || null);
-    }
-    hydratedSettingsStores.add(storeId);
-  } catch (err) {
-    console.warn('[KiranaOS Mongo] Store settings hydration warning:', err.message);
+  if (!force && hydratingSettingsPromises.has(storeId)) {
+    return hydratingSettingsPromises.get(storeId);
   }
+
+  const run = (async () => {
+    try {
+      const col = await getUsersCollection();
+      const doc =
+        (await col.findOne({ store_id: storeId, settings_data: { $ne: null } })) ||
+        (await col.findOne({ store_id: storeId, store_data: { $ne: null } }));
+      if (doc?.store_data) {
+        syncStoreToSqlite(doc.store_data, doc.subscription_data, doc.settings_data || null);
+      }
+      hydratedSettingsStores.add(storeId);
+    } catch (err) {
+      console.warn('[KiranaOS Mongo] Store settings hydration warning:', err.message);
+    } finally {
+      hydratingSettingsPromises.delete(storeId);
+    }
+  })();
+
+  hydratingSettingsPromises.set(storeId, run);
+  return run;
 }
 
 export async function getCategoriesCollection() {
