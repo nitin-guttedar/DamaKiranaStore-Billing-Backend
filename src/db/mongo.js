@@ -636,16 +636,23 @@ export async function upsertMongoProduct(prod) {
   );
 }
 
+export async function deleteMongoProduct(id, storeId = null) {
+  if (!id) return;
+  const col = await getProductsCollection();
+  const filter = storeId ? { id, store_id: storeId } : { id };
+  await col.deleteOne(filter);
+}
+
 export async function syncLocalCatalogToMongo(storeId = null) {
   const db = getDb();
   if (!db || typeof db.query !== 'function') return { categories: 0, products: 0 };
 
   const cats = storeId
-    ? db.query('SELECT * FROM categories WHERE store_id = ?', [storeId])
-    : db.query('SELECT * FROM categories');
+    ? db.query('SELECT * FROM categories WHERE store_id = ? AND is_active = 1', [storeId])
+    : db.query('SELECT * FROM categories WHERE is_active = 1');
   const prods = storeId
-    ? db.query('SELECT * FROM products WHERE store_id = ?', [storeId])
-    : db.query('SELECT * FROM products');
+    ? db.query('SELECT * FROM products WHERE store_id = ? AND is_active = 1', [storeId])
+    : db.query('SELECT * FROM products WHERE is_active = 1');
 
   if (cats.length > 0) {
     const catCol = await getCategoriesCollection();
@@ -735,8 +742,8 @@ export async function ensureStoreCatalogHydrated(storeId) {
     const catCol = await getCategoriesCollection();
     const prodCol = await getProductsCollection();
     const [mongoCats, mongoProds] = await Promise.all([
-      catCol.find({ store_id: storeId }).toArray(),
-      prodCol.find({ store_id: storeId }).toArray()
+      catCol.find({ store_id: storeId, is_active: { $ne: 0 } }).toArray(),
+      prodCol.find({ store_id: storeId, is_active: { $ne: 0 } }).toArray()
     ]);
 
     if (mongoCats.length > 0 || mongoProds.length > 0) {
