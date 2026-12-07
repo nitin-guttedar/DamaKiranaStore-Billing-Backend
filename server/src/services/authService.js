@@ -56,21 +56,36 @@ export class AuthService {
 
     let user = null;
     let fromMongo = false;
+    let passwordVerified = false;
 
-    // 1. Primary check: Query MongoDB credentials collection
-    try {
-      const mongoUser = await findMongoUserByEmail(normalizedEmail);
-      if (mongoUser) {
-        user = mongoUser;
-        fromMongo = true;
-      }
-    } catch (err) {
-      console.warn('[KiranaOS Auth] MongoDB credential lookup warning, falling back to local storage:', err.message);
+    const localUser = db.get('SELECT * FROM users WHERE LOWER(email) = ?', [normalizedEmail]);
+
+    // Locally, trust existing active SQLite credential match immediately for zero-wait offline login
+    if (
+      !process.env.VERCEL &&
+      localUser &&
+      (localUser.is_active === 1 || localUser.is_active === true) &&
+      (await this.comparePassword(password, localUser.password_hash))
+    ) {
+      user = localUser;
+      passwordVerified = true;
     }
 
-    // 2. Offline fallback: Query local SQLite storage if not found in MongoDB
+    // Check MongoDB when running in serverless, when missing locally, or when local hash mismatched
     if (!user) {
-      user = db.get('SELECT * FROM users WHERE email = ?', [normalizedEmail]);
+      try {
+        const mongoUser = await findMongoUserByEmail(normalizedEmail);
+        if (mongoUser) {
+          user = mongoUser;
+          fromMongo = true;
+        }
+      } catch (err) {
+        console.warn('[KiranaOS Auth] MongoDB credential lookup warning, falling back to local storage:', err.message);
+      }
+    }
+
+    if (!user && localUser) {
+      user = localUser;
     }
 
     if (!user) {
@@ -81,9 +96,11 @@ export class AuthService {
       throw new Error('Your user account has been deactivated. Please contact support.');
     }
 
-    const isMatch = await this.comparePassword(password, user.password_hash);
-    if (!isMatch) {
-      throw new Error('Invalid email or password');
+    if (!passwordVerified) {
+      const isMatch = await this.comparePassword(password, user.password_hash);
+      if (!isMatch) {
+        throw new Error('Invalid email or password');
+      }
     }
 
     // Mirror credential and store record to local SQLite so local FKs (sales, shifts) and bill printing succeed

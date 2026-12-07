@@ -5,6 +5,8 @@ import { getDb } from './index.js';
 let cachedClient = null;
 let cachedDb = null;
 let clientPromise = null;
+let mongoOfflineUntil = 0;
+const MONGO_OFFLINE_COOLDOWN_MS = 30000;
 
 /**
  * Returns a connected MongoDB client (reusing instance in serverless / hot environments)
@@ -14,19 +16,29 @@ export async function getMongoClient() {
     return cachedClient;
   }
 
+  if (!process.env.VERCEL && Date.now() < mongoOfflineUntil) {
+    throw new Error('MongoDB offline (cooldown active)');
+  }
+
   if (!clientPromise) {
     const uri = config.mongo.uri;
+    const timeoutMs = process.env.VERCEL ? 5000 : 2000;
     const client = new MongoClient(uri, {
       maxPoolSize: 10,
-      serverSelectionTimeoutMS: 8000,
+      serverSelectionTimeoutMS: timeoutMs,
+      connectTimeoutMS: timeoutMs,
       socketTimeoutMS: 20000,
     });
     clientPromise = client.connect().then((c) => {
       cachedClient = c;
+      mongoOfflineUntil = 0;
       console.log('[KiranaOS Mongo] Connected to MongoDB Atlas cluster');
       return c;
     }).catch((err) => {
       clientPromise = null;
+      if (!process.env.VERCEL) {
+        mongoOfflineUntil = Date.now() + MONGO_OFFLINE_COOLDOWN_MS;
+      }
       console.error('[KiranaOS Mongo] Failed to connect to MongoDB Atlas:', err.message);
       throw err;
     });
@@ -537,6 +549,21 @@ export async function ensureStoreSettingsHydrated(storeId, { force = false } = {
 
   const db = getDb();
   if (!db || typeof db.get !== 'function') return;
+
+  if (!force && !process.env.VERCEL) {
+    const localStore = db.get('SELECT id, name, updated_at FROM stores WHERE id = ?', [storeId]);
+    const localSettings = db.get('SELECT id FROM store_settings WHERE store_id = ?', [storeId]);
+    const hasLocalConfig =
+      localStore &&
+      localStore.updated_at !== '1970-01-01 00:00:00' &&
+      (localStore.name || '').trim() !== '' &&
+      localStore.name !== 'Kirana Store' &&
+      localSettings;
+    if (hasLocalConfig) {
+      hydratedSettingsStores.add(storeId);
+      return;
+    }
+  }
 
   if (!force && hydratingSettingsPromises.has(storeId)) {
     return hydratingSettingsPromises.get(storeId);

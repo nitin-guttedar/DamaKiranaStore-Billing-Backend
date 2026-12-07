@@ -33,28 +33,36 @@ export async function login(req, res, next) {
 
 export async function me(req, res) {
   const db = getDb();
-  let user = null;
+  let user = db.get(
+    'SELECT id, store_id, email, full_name, phone, role, must_change_password FROM users WHERE id = ?',
+    [req.user.userId]
+  );
 
-  // 1. Primary check: Query MongoDB credentials collection
-  try {
-    const mongoUser = await findMongoUserById(req.user.userId);
-    if (mongoUser) {
-      user = mongoUser;
-      if (mongoUser.store_data) {
-        syncStoreToSqlite(mongoUser.store_data, mongoUser.subscription_data, mongoUser.settings_data || null);
+  // Locally, return cached SQLite session immediately and sync MongoDB in background
+  if (!process.env.VERCEL && user) {
+    findMongoUserById(req.user.userId)
+      .then((mongoUser) => {
+        if (mongoUser) {
+          if (mongoUser.store_data) {
+            syncStoreToSqlite(mongoUser.store_data, mongoUser.subscription_data, mongoUser.settings_data || null);
+          }
+          syncUserToSqlite(mongoUser);
+        }
+      })
+      .catch(() => {});
+  } else {
+    try {
+      const mongoUser = await findMongoUserById(req.user.userId);
+      if (mongoUser) {
+        user = mongoUser;
+        if (mongoUser.store_data) {
+          syncStoreToSqlite(mongoUser.store_data, mongoUser.subscription_data, mongoUser.settings_data || null);
+        }
+        syncUserToSqlite(mongoUser);
       }
-      syncUserToSqlite(mongoUser);
+    } catch (err) {
+      console.warn('[KiranaOS me] MongoDB credential lookup warning:', err.message);
     }
-  } catch (err) {
-    console.warn('[KiranaOS me] MongoDB credential lookup warning:', err.message);
-  }
-
-  // 2. Offline fallback: Query SQLite
-  if (!user) {
-    user = db.get(
-      'SELECT id, store_id, email, full_name, phone, role, must_change_password FROM users WHERE id = ?',
-      [req.user.userId]
-    );
   }
 
   if (!user) {
