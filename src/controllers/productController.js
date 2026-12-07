@@ -396,16 +396,18 @@ export function updateProduct(req, res) {
   }
 }
 
-export function adjustStock(req, res) {
+export async function adjustStock(req, res) {
   const storeId = req.user.storeId;
-  const { productId, adjustmentQuantity, reason } = req.body;
+  const { productId, adjustmentQuantity, reason = '' } = req.body;
 
-  if (!productId || adjustmentQuantity === undefined || !reason || !reason.trim()) {
+  if (!productId || adjustmentQuantity === undefined) {
     return res.status(400).json({
       success: false,
-      error: 'Product ID, adjustment quantity, and mandatory reason are required'
+      error: 'Product ID and adjustment quantity are required'
     });
   }
+
+  await ensureStoreCatalogHydrated(storeId);
 
   const db = getDb();
   const product = db.get('SELECT * FROM products WHERE id = ? AND store_id = ?', [productId, storeId]);
@@ -418,6 +420,7 @@ export function adjustStock(req, res) {
     return res.status(400).json({ success: false, error: 'Adjustment quantity cannot be zero' });
   }
 
+  const cleanReason = String(reason || '').trim() || 'Stock adjustment';
   const previousStock = Math.max(0, Number(product.stock_quantity) || 0);
   const nextStock = Math.max(0, previousStock + qty);
   const actualDelta = nextStock - previousStock;
@@ -438,7 +441,7 @@ export function adjustStock(req, res) {
         productId,
         actualDelta,
         product.purchase_cost || 0,
-        reason.trim(),
+        cleanReason,
         req.user.userId
       ]
     );
