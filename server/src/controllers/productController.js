@@ -198,7 +198,7 @@ export async function createProduct(req, res) {
   const parsedCost = parseFloat(purchaseCost) || 0;
   const parsedPrice = parseFloat(sellingPrice);
   const parsedMrp = parseFloat(mrp);
-  const parsedStock = parseFloat(stockQuantity) || 0;
+  const parsedStock = Math.max(0, parseFloat(stockQuantity) || 0);
 
   db.transaction((tx) => {
     tx.run(
@@ -375,9 +375,13 @@ export function adjustStock(req, res) {
     return res.status(400).json({ success: false, error: 'Adjustment quantity cannot be zero' });
   }
 
+  const previousStock = Math.max(0, Number(product.stock_quantity) || 0);
+  const nextStock = Math.max(0, previousStock + qty);
+  const actualDelta = nextStock - previousStock;
+
   db.transaction((tx) => {
     tx.run(
-      'UPDATE products SET stock_quantity = stock_quantity + ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?',
+      'UPDATE products SET stock_quantity = MAX(0, COALESCE(stock_quantity, 0) + ?), updated_at = CURRENT_TIMESTAMP WHERE id = ?',
       [qty, productId]
     );
 
@@ -389,7 +393,7 @@ export function adjustStock(req, res) {
         `mov_${crypto.randomUUID()}`,
         storeId,
         productId,
-        qty,
+        actualDelta,
         product.purchase_cost || 0,
         reason.trim(),
         req.user.userId
@@ -401,7 +405,9 @@ export function adjustStock(req, res) {
   upsertMongoProduct(updated).catch((e) => console.warn('[KiranaOS Mongo] Stock sync warning:', e.message));
   res.json({
     success: true,
-    message: `Stock adjusted by ${qty > 0 ? '+' : ''}${qty} ${product.unit}`,
+    message: previousStock + qty < 0
+      ? `Stock reduced to 0 ${product.unit} (clamped at 0)`
+      : `Stock adjusted by ${qty > 0 ? '+' : ''}${qty} ${product.unit}`,
     stockQuantity: updated.stock_quantity
   });
 }

@@ -1,7 +1,12 @@
 import { PosService } from '../services/posService.js';
 import { getDb } from '../db/index.js';
 import { syncLocalDiskJson } from '../services/diskJsonBackup.js';
-import { ensureStoreCatalogHydrated, ensureStoreSettingsHydrated, ensureUserHydratedInSqlite } from '../db/mongo.js';
+import {
+  ensureStoreCatalogHydrated,
+  ensureStoreSettingsHydrated,
+  ensureUserHydratedInSqlite,
+  upsertMongoProduct
+} from '../db/mongo.js';
 
 export async function checkout(req, res) {
   try {
@@ -38,6 +43,18 @@ export async function checkout(req, res) {
     });
 
     syncLocalDiskJson(storeId);
+    const productIds = [...new Set((items || []).map((i) => i?.productId).filter(Boolean))];
+    if (productIds.length > 0) {
+      const db = getDb();
+      const placeholders = productIds.map(() => '?').join(', ');
+      const updatedProducts = db.query(
+        `SELECT * FROM products WHERE store_id = ? AND id IN (${placeholders})`,
+        [storeId, ...productIds]
+      );
+      Promise.all(updatedProducts.map((p) => upsertMongoProduct(p))).catch((e) =>
+        console.warn('[KiranaOS Mongo] Checkout stock sync warning:', e.message)
+      );
+    }
     res.status(201).json(receipt);
   } catch (err) {
     res.status(400).json({ success: false, error: err.message });

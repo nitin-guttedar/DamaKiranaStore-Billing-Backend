@@ -159,7 +159,7 @@ export class PosService {
               Number(snap.purchaseCost ?? snap.purchase_cost) || 0,
               Number(snap.sellingPrice ?? snap.selling_price ?? item.sellingPrice) || 0,
               Number(snap.mrp ?? snap.sellingPrice ?? item.sellingPrice) || 0,
-              Number(snap.stockQuantity ?? snap.stock_quantity) || 0,
+              Math.max(0, Number(snap.stockQuantity ?? snap.stock_quantity) || 0),
               snap.hsnCode || snap.hsn_code || '2106',
               Number(snap.taxRate ?? snap.tax_rate) || 0,
               snap.isLooseWeight || snap.is_loose_weight ? 1 : 0
@@ -218,10 +218,11 @@ export class PosService {
           totalAmount: lineNet
         });
 
-        // Stock deduction
+        // Stock deduction (always allow billing even when stock is 0; clamp deduction at 0 later)
         stockUpdates.push({
           productId: product.id,
           productName: product.name,
+          currentStock: Math.max(0, Number(product.stock_quantity) || 0),
           deductQty: qty,
           unitCost: product.purchase_cost || 0
         });
@@ -357,12 +358,17 @@ export class PosService {
         );
       }
 
-      // Deduct stock and log movement
+      // Deduct stock (never drop below 0) and log movement
       for (const update of stockUpdates) {
         tx.run(
-          'UPDATE products SET stock_quantity = stock_quantity - ? WHERE id = ? AND store_id = ?',
+          'UPDATE products SET stock_quantity = MAX(0, COALESCE(stock_quantity, 0) - ?) WHERE id = ? AND store_id = ?',
           [update.deductQty, update.productId, storeId]
         );
+
+        const actualDeducted = Math.min(update.currentStock, update.deductQty);
+        const movementReason = update.currentStock < update.deductQty
+          ? `Sold ${update.deductQty} in invoice ${invoiceNumber} (stock clamped at 0)`
+          : `Sold in invoice ${invoiceNumber}`;
 
         tx.run(
           `INSERT INTO stock_movements (
@@ -372,10 +378,10 @@ export class PosService {
             `mov_${crypto.randomUUID()}`,
             storeId,
             update.productId,
-            -update.deductQty,
+            -actualDeducted,
             update.unitCost,
             invoiceNumber,
-            `Sold in invoice ${invoiceNumber}`,
+            movementReason,
             cashierId
           ]
         );

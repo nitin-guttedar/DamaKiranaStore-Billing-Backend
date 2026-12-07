@@ -486,6 +486,9 @@ export function runMigrations() {
     CREATE INDEX IF NOT EXISTS idx_stock_movements_product ON stock_movements(product_id, created_at);
   `);
 
+  // Heal any historical negative product stock values so stock never stays below 0
+  db.exec('UPDATE products SET stock_quantity = 0 WHERE stock_quantity < 0;');
+
   console.log('[KiranaOS DB] Migrations executed successfully.');
 }
 
