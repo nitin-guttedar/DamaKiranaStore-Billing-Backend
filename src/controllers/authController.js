@@ -38,7 +38,7 @@ export async function me(req, res) {
     [req.user.userId]
   );
 
-  // Locally, return cached SQLite session immediately and sync MongoDB in background
+  // Locally, return cached SQLite session immediately and sync user/store settings with MongoDB in background
   if (!process.env.VERCEL && user) {
     findMongoUserById(req.user.userId)
       .then((mongoUser) => {

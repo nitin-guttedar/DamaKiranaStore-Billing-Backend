@@ -3,11 +3,9 @@ import { getDb } from '../db/index.js';
 import {
   ensureStoreCatalogHydrated,
   flushPendingMongoOps,
-  recordPendingMongoOp,
   syncProductToMongoOrQueue,
   syncProductsBatchToMongoOrQueue,
-  deleteProductFromMongoOrQueue,
-  upsertMongoCategory
+  deleteProductFromMongoOrQueue
 } from '../db/mongo.js';
 
 function parseStrictFinite(val) {
@@ -199,7 +197,6 @@ export async function bulkUploadProducts(req, res) {
   const allocator = createSerialBarcodeAllocator(db, storeId);
 
   const affectedIds = [];
-  const createdCategories = [];
   const errors = [];
   const skipped = [];
   let created = 0;
@@ -267,14 +264,6 @@ export async function bulkUploadProducts(req, res) {
             catByName.set(normCat, newCatId);
             catById.add(newCatId);
             resolvedCatId = newCatId;
-            createdCategories.push({
-              id: newCatId,
-              store_id: storeId,
-              name: catName,
-              description: '',
-              is_active: 1,
-              created_at: new Date().toISOString()
-            });
           }
         }
 
@@ -408,14 +397,6 @@ export async function bulkUploadProducts(req, res) {
       );
     }
 
-    for (const c of createdCategories) {
-      try {
-        await upsertMongoCategory(c);
-      } catch (e) {
-        recordPendingMongoOp(storeId, 'CATEGORY', c.id, 'UPSERT');
-        console.warn('[KiranaOS Mongo] Bulk category sync warning:', e.message);
-      }
-    }
     if (savedProducts.length > 0) {
       await syncProductsBatchToMongoOrQueue(savedProducts, storeId);
     }
@@ -868,10 +849,9 @@ export function exportCsv(req, res) {
   res.send(header + rows);
 }
 
-export async function getCategories(req, res) {
+export function getCategories(req, res) {
   try {
     const storeId = req.user.storeId;
-    await ensureStoreCatalogHydrated(storeId);
     const db = getDb();
     const categories = db.query(
       'SELECT * FROM categories WHERE store_id = ? AND is_active = 1 ORDER BY name ASC',
@@ -883,7 +863,7 @@ export async function getCategories(req, res) {
   }
 }
 
-export async function createCategory(req, res) {
+export function createCategory(req, res) {
   const storeId = req.user.storeId;
   const { name, description } = req.body;
   if (!name || !name.trim()) {
@@ -898,12 +878,6 @@ export async function createCategory(req, res) {
       [id, storeId, name.trim(), description || '']
     );
     const created = db.get('SELECT * FROM categories WHERE id = ?', [id]);
-    try {
-      await upsertMongoCategory(created);
-    } catch (e) {
-      recordPendingMongoOp(storeId, 'CATEGORY', id, 'UPSERT');
-      console.warn('[KiranaOS Mongo] Category upsert warning:', e.message);
-    }
     res.status(201).json({ success: true, category: created });
   } catch (err) {
     res.status(400).json({ success: false, error: 'Category with this name already exists' });

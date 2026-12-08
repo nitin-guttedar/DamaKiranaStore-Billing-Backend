@@ -1,7 +1,7 @@
 import fs from 'fs';
 import { getDb } from '../db/index.js';
 import { config } from '../config/index.js';
-import { ensureStoreSettingsHydrated, syncStoreSettingsToMongo } from '../db/mongo.js';
+import { ensureStoreSettingsHydrated, syncStoreSettingsToMongo, recordPendingMongoOp } from '../db/mongo.js';
 
 export async function getSettings(req, res) {
   const storeId = req.user.storeId;
@@ -140,11 +140,12 @@ export async function updateSettings(req, res) {
   const updatedStore = db.get('SELECT * FROM stores WHERE id = ?', [storeId]);
   const updatedSettings = db.get('SELECT * FROM store_settings WHERE store_id = ?', [storeId]);
 
-  // Persist to MongoDB Atlas (users.store_data & users.settings_data) without failing offline writes
+  // Persist store profile & settings to MongoDB Atlas (queued locally if offline)
   try {
     await syncStoreSettingsToMongo(storeId, updatedStore, updatedSettings);
   } catch (err) {
-    console.warn('[KiranaOS Settings] MongoDB sync warning (saved locally in SQLite):', err.message);
+    recordPendingMongoOp(storeId, 'SETTINGS', storeId, 'UPSERT');
+    console.warn('[KiranaOS Settings] MongoDB sync queued for online restore:', err.message);
   }
 
   res.json({ success: true, store: updatedStore, settings: updatedSettings });

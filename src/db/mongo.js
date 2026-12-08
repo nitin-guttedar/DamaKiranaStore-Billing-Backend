@@ -543,6 +543,7 @@ export async function syncStoreSettingsToMongo(storeId, storeRow, settingsRow) {
   if (settings_data) updateFields.settings_data = settings_data;
 
   await col.updateMany({ store_id: storeId }, { $set: updateFields });
+  clearPendingMongoOp('SETTINGS', storeId);
   hydratedSettingsStores.add(storeId);
 }
 
@@ -612,23 +613,8 @@ export async function getProductsCollection() {
   return col;
 }
 
-export async function upsertMongoCategory(cat) {
-  if (!cat || !cat.id) return;
-  const col = await getCategoriesCollection();
-  await col.updateOne(
-    { id: cat.id },
-    {
-      $set: {
-        id: cat.id,
-        store_id: cat.store_id,
-        name: cat.name,
-        description: cat.description || '',
-        is_active: cat.is_active !== undefined ? (cat.is_active ? 1 : 0) : 1,
-        created_at: cat.created_at || new Date().toISOString()
-      }
-    },
-    { upsert: true }
-  );
+export async function upsertMongoCategory(_cat) {
+  // Categories stay local in SQLite (offline POS: only products sync to MongoDB)
 }
 
 function buildMongoProductDoc(prod) {
@@ -646,7 +632,10 @@ function buildMongoProductDoc(prod) {
     selling_price: Number(prod.selling_price) || 0,
     mrp: Number(prod.mrp) || 0,
     stock_quantity: Math.max(0, Number(prod.stock_quantity) || 0),
-    reorder_threshold: Number(prod.reorder_threshold) || 10,
+    reorder_threshold:
+      prod.reorder_threshold !== undefined && prod.reorder_threshold !== null && Number.isFinite(Number(prod.reorder_threshold))
+        ? Math.max(0, Number(prod.reorder_threshold))
+        : 10,
     hsn_code: prod.hsn_code || '2106',
     tax_rate: Number(prod.tax_rate) || 0,
     is_loose_weight: prod.is_loose_weight ? 1 : 0,
@@ -797,13 +786,17 @@ export async function flushPendingMongoOps(storeId = null) {
       await deleteMongoProduct(opRow.entity_id, opRow.store_id);
       db.run('DELETE FROM pending_mongo_ops WHERE id = ?', [opRow.id]);
       flushed++;
-    } else if (opRow.entity_type === 'CATEGORY' && opRow.op === 'UPSERT') {
-      const cat = db.get('SELECT * FROM categories WHERE id = ? AND store_id = ?', [opRow.entity_id, opRow.store_id]);
-      if (cat) {
-        await upsertMongoCategory(cat);
+    } else if (opRow.entity_type === 'SETTINGS') {
+      const storeRow = db.get('SELECT * FROM stores WHERE id = ?', [opRow.store_id]);
+      const settingsRow = db.get('SELECT * FROM store_settings WHERE store_id = ?', [opRow.store_id]);
+      if (storeRow) {
+        await syncStoreSettingsToMongo(storeRow.id, storeRow, settingsRow);
       }
       db.run('DELETE FROM pending_mongo_ops WHERE id = ?', [opRow.id]);
       flushed++;
+    } else {
+      // Categories and all remaining transactional data stay strictly local in SQLite
+      db.run('DELETE FROM pending_mongo_ops WHERE id = ?', [opRow.id]);
     }
   }
 
@@ -820,37 +813,11 @@ export async function flushPendingMongoOps(storeId = null) {
 
 export async function syncLocalCatalogToMongo(storeId = null) {
   const db = getDb();
-  if (!db || typeof db.query !== 'function') return { categories: 0, products: 0 };
+  if (!db || typeof db.query !== 'function') return { products: 0 };
 
-  const cats = storeId
-    ? db.query('SELECT * FROM categories WHERE store_id = ? AND is_active = 1', [storeId])
-    : db.query('SELECT * FROM categories WHERE is_active = 1');
   const prods = storeId
     ? db.query('SELECT * FROM products WHERE store_id = ? AND is_active = 1', [storeId])
     : db.query('SELECT * FROM products WHERE is_active = 1');
-
-  if (cats.length > 0) {
-    const catCol = await getCategoriesCollection();
-    await catCol.bulkWrite(
-      cats.map((c) => ({
-        updateOne: {
-          filter: { id: c.id },
-          update: {
-            $set: {
-              id: c.id,
-              store_id: c.store_id,
-              name: c.name,
-              description: c.description || '',
-              is_active: c.is_active ? 1 : 0,
-              created_at: c.created_at || new Date().toISOString()
-            }
-          },
-          upsert: true
-        }
-      })),
-      { ordered: false }
-    );
-  }
 
   if (prods.length > 0) {
     await upsertMongoProductsBatch(prods);
@@ -864,7 +831,7 @@ export async function syncLocalCatalogToMongo(storeId = null) {
     await syncStoreSettingsToMongo(s.id, s, settingsRow);
   }
 
-  return { categories: cats.length, products: prods.length };
+  return { products: prods.length };
 }
 
 export async function ensureStoreCatalogHydrated(storeId, { force = false } = {}) {
@@ -889,12 +856,8 @@ export async function ensureStoreCatalogHydrated(storeId, { force = false } = {}
       // 1. Push any queued offline SQLite changes up to MongoDB first
       await flushPendingMongoOps(storeId);
 
-      const catCol = await getCategoriesCollection();
       const prodCol = await getProductsCollection();
-      const [mongoCats, mongoProds] = await Promise.all([
-        catCol.find({ store_id: storeId, is_active: { $ne: 0 } }).toArray(),
-        prodCol.find({ store_id: storeId, is_active: { $ne: 0 } }).toArray()
-      ]);
+      const mongoProds = await prodCol.find({ store_id: storeId, is_active: { $ne: 0 } }).toArray();
 
       let pendingDeletes = new Set();
       try {
@@ -907,7 +870,7 @@ export async function ensureStoreCatalogHydrated(storeId, { force = false } = {}
         // ignore
       }
 
-      if (mongoCats.length > 0 || mongoProds.length > 0) {
+      if (mongoProds.length > 0) {
         await ensureStoreSettingsHydrated(storeId);
         // Ensure store row exists so SQLite FKs never fail
         const storeRow = db.get('SELECT id FROM stores WHERE id = ?', [storeId]);
@@ -916,6 +879,9 @@ export async function ensureStoreCatalogHydrated(storeId, { force = false } = {}
         }
       }
 
+      const localCatIds = new Set(
+        db.query('SELECT id FROM categories WHERE store_id = ?', [storeId]).map((c) => c.id)
+      );
       const existingRows = db.query(
         'SELECT id, barcode, name, updated_at, is_active FROM products WHERE store_id = ?',
         [storeId]
@@ -939,18 +905,6 @@ export async function ensureStoreCatalogHydrated(storeId, { force = false } = {}
       });
 
       db.transaction((tx) => {
-        for (const c of mongoCats) {
-          tx.run(
-            `INSERT INTO categories (id, store_id, name, description, is_active)
-             VALUES (?, ?, ?, ?, ?)
-             ON CONFLICT(id) DO UPDATE SET
-               name = excluded.name,
-               description = excluded.description,
-               is_active = excluded.is_active`,
-            [c.id, storeId, c.name, c.description || '', c.is_active ? 1 : 0]
-          );
-        }
-
         for (const p of orderedMongoProds) {
           mongoById.set(p.id, p);
           if (pendingDeletes.has(p.id)) continue;
@@ -1001,6 +955,8 @@ export async function ensureStoreCatalogHydrated(storeId, { force = false } = {}
               localByBarcode.set(effectiveBarcode, nextRowMeta);
             }
 
+            const resolvedCategoryId = p.category_id && localCatIds.has(p.category_id) ? p.category_id : null;
+
             tx.run(
               `INSERT INTO products (
                 id, store_id, category_id, supplier_id, name, sku, barcode, brand, unit,
@@ -1008,7 +964,7 @@ export async function ensureStoreCatalogHydrated(storeId, { force = false } = {}
                 hsn_code, tax_rate, is_loose_weight, expiry_date, is_active, created_at, updated_at
               ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, COALESCE(?, CURRENT_TIMESTAMP), COALESCE(?, CURRENT_TIMESTAMP))
               ON CONFLICT(id) DO UPDATE SET
-                category_id = excluded.category_id,
+                category_id = COALESCE(excluded.category_id, products.category_id),
                 name = excluded.name,
                 sku = excluded.sku,
                 barcode = excluded.barcode,
@@ -1028,7 +984,7 @@ export async function ensureStoreCatalogHydrated(storeId, { force = false } = {}
               [
                 p.id,
                 storeId,
-                p.category_id || null,
+                resolvedCategoryId,
                 null,
                 p.name,
                 p.sku || null,

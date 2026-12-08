@@ -12,9 +12,11 @@ export async function checkout(req, res) {
   try {
     const storeId = req.user.storeId;
     const cashierId = req.user.userId;
-    await ensureStoreSettingsHydrated(storeId);
-    await ensureUserHydratedInSqlite(req.user, storeId);
-    await ensureStoreCatalogHydrated(storeId);
+    if (process.env.VERCEL) {
+      await ensureStoreSettingsHydrated(storeId);
+      await ensureUserHydratedInSqlite(req.user, storeId);
+      await ensureStoreCatalogHydrated(storeId);
+    }
     const {
       items,
       payments,
@@ -43,7 +45,14 @@ export async function checkout(req, res) {
     });
 
     syncLocalDiskJson(storeId);
-    const productIds = [...new Set((items || []).map((i) => i?.productId).filter(Boolean))];
+    const productIds = [
+      ...new Set(
+        [
+          ...(items || []).map((i) => i?.productId),
+          ...(receipt.items || []).map((i) => i?.productId || i?.product_id)
+        ].filter(Boolean)
+      )
+    ];
     if (productIds.length > 0) {
       const db = getDb();
       const placeholders = productIds.map(() => '?').join(', ');
