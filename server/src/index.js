@@ -25,7 +25,7 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 import { seedDatabase, ensureDefaultMongoCredentials } from './db/seed.js';
-import { syncLocalCatalogToMongo } from './db/mongo.js';
+import { ensureStoreCatalogHydrated, syncLocalCatalogToMongo } from './db/mongo.js';
 
 // Initialize database schema and ensure initial demo dataset exists
 try {
@@ -41,7 +41,10 @@ try {
       ensureDefaultMongoCredentials().catch(e => console.warn('[KiranaOS Mongo Sync]:', e.message));
     }
     if (!process.env.VERCEL) {
-      syncLocalCatalogToMongo().catch(e => console.warn('[KiranaOS Mongo Catalog Sync]:', e.message));
+      const storeRows = db.query('SELECT id FROM stores');
+      Promise.all(storeRows.map((s) => ensureStoreCatalogHydrated(s.id, { force: true })))
+        .then(() => syncLocalCatalogToMongo())
+        .catch((e) => console.warn('[KiranaOS Mongo Catalog Sync]:', e.message));
     }
   }
 } catch (err) {

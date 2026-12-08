@@ -141,6 +141,29 @@ export class PosService {
           storeId
         ]);
 
+        if (!product && item.productSnapshot) {
+          const snapBarcode = item.productSnapshot.barcode ? String(item.productSnapshot.barcode).trim() : '';
+          const snapSku = item.productSnapshot.sku ? String(item.productSnapshot.sku).trim() : '';
+          if (snapBarcode) {
+            product = tx.get(
+              `SELECT * FROM products
+               WHERE store_id = ? AND is_active = 1
+                 AND (LOWER(TRIM(COALESCE(barcode, ''))) = LOWER(?) OR LOWER(TRIM(COALESCE(sku, ''))) = LOWER(?))
+               LIMIT 1`,
+              [storeId, snapBarcode, snapBarcode]
+            );
+          }
+          if (!product && snapSku) {
+            product = tx.get(
+              `SELECT * FROM products
+               WHERE store_id = ? AND is_active = 1
+                 AND LOWER(TRIM(COALESCE(sku, ''))) = LOWER(?)
+               LIMIT 1`,
+              [storeId, snapSku]
+            );
+          }
+        }
+
         if (!product && item.productSnapshot?.name) {
           const snap = item.productSnapshot;
           tx.run(

@@ -459,7 +459,9 @@ export async function seedMongoCredentials(seedUsers = []) {
   }
 }
 
-const hydratedCatalogStores = new Set();
+const hydratedCatalogAt = new Map();
+const hydratingCatalogPromises = new Map();
+const CATALOG_HYDRATE_TTL_MS = 30000;
 const hydratedSettingsStores = new Set();
 const hydratingSettingsPromises = new Map();
 const hydratedUsers = new Set();
@@ -629,37 +631,55 @@ export async function upsertMongoCategory(cat) {
   );
 }
 
+function buildMongoProductDoc(prod) {
+  return {
+    id: prod.id,
+    store_id: prod.store_id,
+    category_id: prod.category_id || null,
+    supplier_id: prod.supplier_id || null,
+    name: prod.name,
+    sku: prod.sku || null,
+    barcode: prod.barcode || null,
+    brand: prod.brand || null,
+    unit: prod.unit || 'PCS',
+    purchase_cost: Number(prod.purchase_cost) || 0,
+    selling_price: Number(prod.selling_price) || 0,
+    mrp: Number(prod.mrp) || 0,
+    stock_quantity: Math.max(0, Number(prod.stock_quantity) || 0),
+    reorder_threshold: Number(prod.reorder_threshold) || 10,
+    hsn_code: prod.hsn_code || '2106',
+    tax_rate: Number(prod.tax_rate) || 0,
+    is_loose_weight: prod.is_loose_weight ? 1 : 0,
+    expiry_date: prod.expiry_date || null,
+    is_active: prod.is_active !== undefined ? (prod.is_active ? 1 : 0) : 1,
+    created_at: prod.created_at || new Date().toISOString(),
+    updated_at: prod.updated_at || new Date().toISOString()
+  };
+}
+
 export async function upsertMongoProduct(prod) {
   if (!prod || !prod.id) return;
   const col = await getProductsCollection();
   await col.updateOne(
     { id: prod.id },
-    {
-      $set: {
-        id: prod.id,
-        store_id: prod.store_id,
-        category_id: prod.category_id || null,
-        supplier_id: prod.supplier_id || null,
-        name: prod.name,
-        sku: prod.sku || null,
-        barcode: prod.barcode || null,
-        brand: prod.brand || null,
-        unit: prod.unit || 'PCS',
-        purchase_cost: Number(prod.purchase_cost) || 0,
-        selling_price: Number(prod.selling_price) || 0,
-        mrp: Number(prod.mrp) || 0,
-        stock_quantity: Math.max(0, Number(prod.stock_quantity) || 0),
-        reorder_threshold: Number(prod.reorder_threshold) || 10,
-        hsn_code: prod.hsn_code || '2106',
-        tax_rate: Number(prod.tax_rate) || 0,
-        is_loose_weight: prod.is_loose_weight ? 1 : 0,
-        expiry_date: prod.expiry_date || null,
-        is_active: prod.is_active !== undefined ? (prod.is_active ? 1 : 0) : 1,
-        created_at: prod.created_at || new Date().toISOString(),
-        updated_at: prod.updated_at || new Date().toISOString()
-      }
-    },
+    { $set: buildMongoProductDoc(prod) },
     { upsert: true }
+  );
+}
+
+export async function upsertMongoProductsBatch(prods = []) {
+  const valid = (prods || []).filter((p) => p && p.id);
+  if (valid.length === 0) return;
+  const col = await getProductsCollection();
+  await col.bulkWrite(
+    valid.map((p) => ({
+      updateOne: {
+        filter: { id: p.id },
+        update: { $set: buildMongoProductDoc(p) },
+        upsert: true
+      }
+    })),
+    { ordered: false }
   );
 }
 
@@ -668,6 +688,134 @@ export async function deleteMongoProduct(id, storeId = null) {
   const col = await getProductsCollection();
   const filter = storeId ? { id, store_id: storeId } : { id };
   await col.deleteOne(filter);
+}
+
+export function recordPendingMongoOp(storeId, entityType, entityId, op = 'UPSERT') {
+  if (!storeId || !entityType || !entityId) return;
+  try {
+    const db = getDb();
+    if (!db || typeof db.run !== 'function') return;
+    const key = `${entityType}_${entityId}`;
+    db.run(
+      `INSERT INTO pending_mongo_ops (id, store_id, entity_type, entity_id, op, created_at)
+       VALUES (?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+       ON CONFLICT(id) DO UPDATE SET
+         op = excluded.op,
+         created_at = CURRENT_TIMESTAMP`,
+      [key, storeId, entityType, entityId, op]
+    );
+  } catch (e) {
+    // Ignore if table doesn't exist in partial test harnesses
+  }
+}
+
+export function clearPendingMongoOp(entityType, entityId) {
+  if (!entityType || !entityId) return;
+  try {
+    const db = getDb();
+    if (!db || typeof db.run !== 'function') return;
+    db.run('DELETE FROM pending_mongo_ops WHERE id = ?', [`${entityType}_${entityId}`]);
+  } catch {
+    // ignore
+  }
+}
+
+export async function syncProductToMongoOrQueue(prod) {
+  if (!prod || !prod.id) return false;
+  try {
+    await upsertMongoProduct(prod);
+    clearPendingMongoOp('PRODUCT', prod.id);
+    return true;
+  } catch (err) {
+    recordPendingMongoOp(prod.store_id, 'PRODUCT', prod.id, 'UPSERT');
+    console.warn('[KiranaOS Mongo] Product queued for online sync:', err.message);
+    return false;
+  }
+}
+
+export async function syncProductsBatchToMongoOrQueue(prods = [], storeId = null) {
+  const valid = (prods || []).filter((p) => p && p.id);
+  if (valid.length === 0) return true;
+  try {
+    await upsertMongoProductsBatch(valid);
+    for (const p of valid) clearPendingMongoOp('PRODUCT', p.id);
+    return true;
+  } catch (err) {
+    for (const p of valid) {
+      recordPendingMongoOp(p.store_id || storeId, 'PRODUCT', p.id, 'UPSERT');
+    }
+    console.warn('[KiranaOS Mongo] Batch products queued for online sync:', err.message);
+    return false;
+  }
+}
+
+export async function deleteProductFromMongoOrQueue(id, storeId) {
+  if (!id) return false;
+  try {
+    await deleteMongoProduct(id, storeId);
+    clearPendingMongoOp('PRODUCT', id);
+    return true;
+  } catch (err) {
+    recordPendingMongoOp(storeId, 'PRODUCT', id, 'DELETE');
+    console.warn('[KiranaOS Mongo] Product delete queued for online sync:', err.message);
+    return false;
+  }
+}
+
+export async function flushPendingMongoOps(storeId = null) {
+  const db = getDb();
+  if (!db || typeof db.query !== 'function') return 0;
+
+  let ops = [];
+  try {
+    ops = storeId
+      ? db.query('SELECT * FROM pending_mongo_ops WHERE store_id = ? ORDER BY created_at ASC', [storeId])
+      : db.query('SELECT * FROM pending_mongo_ops ORDER BY created_at ASC');
+  } catch {
+    return 0;
+  }
+
+  if (ops.length === 0) return 0;
+
+  // Fail fast before opening collections if Mongo is unreachable
+  await getMongoClient();
+
+  let flushed = 0;
+  const prodUpserts = [];
+  const prodUpsertOpIds = [];
+
+  for (const opRow of ops) {
+    if (opRow.entity_type === 'PRODUCT' && opRow.op === 'UPSERT') {
+      const prod = db.get('SELECT * FROM products WHERE id = ? AND store_id = ?', [opRow.entity_id, opRow.store_id]);
+      if (prod) {
+        prodUpserts.push(prod);
+        prodUpsertOpIds.push(opRow.id);
+      } else {
+        db.run('DELETE FROM pending_mongo_ops WHERE id = ?', [opRow.id]);
+      }
+    } else if (opRow.entity_type === 'PRODUCT' && opRow.op === 'DELETE') {
+      await deleteMongoProduct(opRow.entity_id, opRow.store_id);
+      db.run('DELETE FROM pending_mongo_ops WHERE id = ?', [opRow.id]);
+      flushed++;
+    } else if (opRow.entity_type === 'CATEGORY' && opRow.op === 'UPSERT') {
+      const cat = db.get('SELECT * FROM categories WHERE id = ? AND store_id = ?', [opRow.entity_id, opRow.store_id]);
+      if (cat) {
+        await upsertMongoCategory(cat);
+      }
+      db.run('DELETE FROM pending_mongo_ops WHERE id = ?', [opRow.id]);
+      flushed++;
+    }
+  }
+
+  if (prodUpserts.length > 0) {
+    await upsertMongoProductsBatch(prodUpserts);
+    for (const opId of prodUpsertOpIds) {
+      db.run('DELETE FROM pending_mongo_ops WHERE id = ?', [opId]);
+    }
+    flushed += prodUpserts.length;
+  }
+
+  return flushed;
 }
 
 export async function syncLocalCatalogToMongo(storeId = null) {
@@ -705,41 +853,7 @@ export async function syncLocalCatalogToMongo(storeId = null) {
   }
 
   if (prods.length > 0) {
-    const prodCol = await getProductsCollection();
-    await prodCol.bulkWrite(
-      prods.map((p) => ({
-        updateOne: {
-          filter: { id: p.id },
-          update: {
-            $set: {
-              id: p.id,
-              store_id: p.store_id,
-              category_id: p.category_id || null,
-              supplier_id: p.supplier_id || null,
-              name: p.name,
-              sku: p.sku || null,
-              barcode: p.barcode || null,
-              brand: p.brand || null,
-              unit: p.unit || 'PCS',
-              purchase_cost: Number(p.purchase_cost) || 0,
-              selling_price: Number(p.selling_price) || 0,
-              mrp: Number(p.mrp) || 0,
-              stock_quantity: Math.max(0, Number(p.stock_quantity) || 0),
-              reorder_threshold: Number(p.reorder_threshold) || 10,
-              hsn_code: p.hsn_code || '2106',
-              tax_rate: Number(p.tax_rate) || 0,
-              is_loose_weight: p.is_loose_weight ? 1 : 0,
-              expiry_date: p.expiry_date || null,
-              is_active: p.is_active ? 1 : 0,
-              created_at: p.created_at || new Date().toISOString(),
-              updated_at: p.updated_at || new Date().toISOString()
-            }
-          },
-          upsert: true
-        }
-      })),
-      { ordered: false }
-    );
+    await upsertMongoProductsBatch(prods);
   }
 
   const storesList = storeId
@@ -753,33 +867,76 @@ export async function syncLocalCatalogToMongo(storeId = null) {
   return { categories: cats.length, products: prods.length };
 }
 
-export async function ensureStoreCatalogHydrated(storeId) {
-  if (!storeId || hydratedCatalogStores.has(storeId)) return;
+export async function ensureStoreCatalogHydrated(storeId, { force = false } = {}) {
+  if (!storeId) return;
+
+  const lastSynced = hydratedCatalogAt.get(storeId);
+  if (!force && lastSynced) {
+    if (process.env.VERCEL || Date.now() - lastSynced < CATALOG_HYDRATE_TTL_MS) {
+      return;
+    }
+  }
+
+  if (!force && hydratingCatalogPromises.has(storeId)) {
+    return hydratingCatalogPromises.get(storeId);
+  }
 
   const db = getDb();
   if (!db || typeof db.get !== 'function') return;
 
-  const existingCount = db.get('SELECT COUNT(*) as count FROM products WHERE store_id = ?', [storeId])?.count || 0;
-  if (existingCount > 0) {
-    hydratedCatalogStores.add(storeId);
-    return;
-  }
+  const run = (async () => {
+    try {
+      // 1. Push any queued offline SQLite changes up to MongoDB first
+      await flushPendingMongoOps(storeId);
 
-  try {
-    const catCol = await getCategoriesCollection();
-    const prodCol = await getProductsCollection();
-    const [mongoCats, mongoProds] = await Promise.all([
-      catCol.find({ store_id: storeId, is_active: { $ne: 0 } }).toArray(),
-      prodCol.find({ store_id: storeId, is_active: { $ne: 0 } }).toArray()
-    ]);
+      const catCol = await getCategoriesCollection();
+      const prodCol = await getProductsCollection();
+      const [mongoCats, mongoProds] = await Promise.all([
+        catCol.find({ store_id: storeId, is_active: { $ne: 0 } }).toArray(),
+        prodCol.find({ store_id: storeId, is_active: { $ne: 0 } }).toArray()
+      ]);
 
-    if (mongoCats.length > 0 || mongoProds.length > 0) {
-      await ensureStoreSettingsHydrated(storeId);
-      // Ensure store row exists so SQLite FKs never fail
-      const storeRow = db.get('SELECT id FROM stores WHERE id = ?', [storeId]);
-      if (!storeRow) {
-        syncStoreToSqlite({ id: storeId, name: 'Kirana Store', slug: `store-${storeId}` }, null);
+      let pendingDeletes = new Set();
+      try {
+        const delRows = db.query(
+          "SELECT entity_id FROM pending_mongo_ops WHERE store_id = ? AND entity_type = 'PRODUCT' AND op = 'DELETE'",
+          [storeId]
+        );
+        pendingDeletes = new Set(delRows.map((r) => r.entity_id));
+      } catch {
+        // ignore
       }
+
+      if (mongoCats.length > 0 || mongoProds.length > 0) {
+        await ensureStoreSettingsHydrated(storeId);
+        // Ensure store row exists so SQLite FKs never fail
+        const storeRow = db.get('SELECT id FROM stores WHERE id = ?', [storeId]);
+        if (!storeRow) {
+          syncStoreToSqlite({ id: storeId, name: 'Kirana Store', slug: `store-${storeId}` }, null);
+        }
+      }
+
+      const existingRows = db.query(
+        'SELECT id, barcode, name, updated_at, is_active FROM products WHERE store_id = ?',
+        [storeId]
+      );
+      const localMap = new Map(existingRows.map((r) => [r.id, r]));
+      const localByBarcode = new Map();
+      for (const r of existingRows) {
+        if (r.barcode !== undefined && r.barcode !== null && String(r.barcode) !== '') {
+          localByBarcode.set(String(r.barcode), r);
+        }
+      }
+      const mongoById = new Map();
+
+      // Process active, most-recently-updated products first so newer active items win legacy barcode collisions.
+      const normalizeActiveFlag = (val) => (val === undefined || val === null ? 1 : val ? 1 : 0);
+      const orderedMongoProds = [...mongoProds].sort((a, b) => {
+        const aActive = normalizeActiveFlag(a.is_active);
+        const bActive = normalizeActiveFlag(b.is_active);
+        if (aActive !== bActive) return bActive - aActive;
+        return toEpochMs(b.updated_at) - toEpochMs(a.updated_at);
+      });
 
       db.transaction((tx) => {
         for (const c of mongoCats) {
@@ -794,59 +951,132 @@ export async function ensureStoreCatalogHydrated(storeId) {
           );
         }
 
-        for (const p of mongoProds) {
-          tx.run(
-            `INSERT INTO products (
-              id, store_id, category_id, supplier_id, name, sku, barcode, brand, unit,
-              purchase_cost, selling_price, mrp, stock_quantity, reorder_threshold,
-              hsn_code, tax_rate, is_loose_weight, expiry_date, is_active
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(id) DO UPDATE SET
-              category_id = excluded.category_id,
-              name = excluded.name,
-              sku = excluded.sku,
-              barcode = excluded.barcode,
-              brand = excluded.brand,
-              unit = excluded.unit,
-              purchase_cost = excluded.purchase_cost,
-              selling_price = excluded.selling_price,
-              mrp = excluded.mrp,
-              stock_quantity = excluded.stock_quantity,
-              reorder_threshold = excluded.reorder_threshold,
-              hsn_code = excluded.hsn_code,
-              tax_rate = excluded.tax_rate,
-              is_loose_weight = excluded.is_loose_weight,
-              expiry_date = excluded.expiry_date,
-              is_active = excluded.is_active,
-              updated_at = CURRENT_TIMESTAMP`,
-            [
-              p.id,
-              storeId,
-              p.category_id || null,
-              null,
-              p.name,
-              p.sku || null,
-              p.barcode || null,
-              p.brand || null,
-              p.unit || 'PCS',
-              Number(p.purchase_cost) || 0,
-              Number(p.selling_price) || 0,
-              Number(p.mrp) || 0,
-              Math.max(0, Number(p.stock_quantity) || 0),
-              Number(p.reorder_threshold) || 10,
-              p.hsn_code || '2106',
-              Number(p.tax_rate) || 0,
-              p.is_loose_weight ? 1 : 0,
-              p.expiry_date || null,
-              p.is_active !== undefined ? (p.is_active ? 1 : 0) : 1
-            ]
-          );
+        for (const p of orderedMongoProds) {
+          mongoById.set(p.id, p);
+          if (pendingDeletes.has(p.id)) continue;
+
+          const localRow = localMap.get(p.id);
+          const mongoMs = toEpochMs(p.updated_at);
+          const localMs = toEpochMs(localRow?.updated_at);
+
+          if (!localRow || mongoMs >= localMs) {
+            const pIsActive = normalizeActiveFlag(p.is_active);
+            const incomingBarcode =
+              p.barcode === undefined || p.barcode === null || String(p.barcode) === ''
+                ? null
+                : String(p.barcode);
+            const effectiveBarcode = pIsActive ? incomingBarcode : null;
+
+            if (effectiveBarcode) {
+              const barcodeOwner = localByBarcode.get(effectiveBarcode);
+              if (barcodeOwner && barcodeOwner.id !== p.id) {
+                if (barcodeOwner.is_active) {
+                  console.warn(
+                    `[KiranaOS Mongo] Skipping hydration for ${p.name || p.id} (${p.id}): barcode "${effectiveBarcode}" conflicts with ${barcodeOwner.name || barcodeOwner.id} (${barcodeOwner.id}).`
+                  );
+                  continue;
+                }
+                // Clear stale barcode from archived local row so active Mongo product can hydrate cleanly
+                tx.run('UPDATE products SET barcode = NULL WHERE id = ?', [barcodeOwner.id]);
+                barcodeOwner.barcode = null;
+                localByBarcode.delete(effectiveBarcode);
+              }
+            }
+
+            if (localRow && localRow.barcode !== undefined && localRow.barcode !== null && String(localRow.barcode) !== '') {
+              const oldKey = String(localRow.barcode);
+              if (localByBarcode.get(oldKey)?.id === p.id) {
+                localByBarcode.delete(oldKey);
+              }
+            }
+            const nextRowMeta = {
+              id: p.id,
+              barcode: effectiveBarcode,
+              name: p.name,
+              updated_at: p.updated_at,
+              is_active: pIsActive,
+            };
+            localMap.set(p.id, nextRowMeta);
+            if (effectiveBarcode) {
+              localByBarcode.set(effectiveBarcode, nextRowMeta);
+            }
+
+            tx.run(
+              `INSERT INTO products (
+                id, store_id, category_id, supplier_id, name, sku, barcode, brand, unit,
+                purchase_cost, selling_price, mrp, stock_quantity, reorder_threshold,
+                hsn_code, tax_rate, is_loose_weight, expiry_date, is_active, created_at, updated_at
+              ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, COALESCE(?, CURRENT_TIMESTAMP), COALESCE(?, CURRENT_TIMESTAMP))
+              ON CONFLICT(id) DO UPDATE SET
+                category_id = excluded.category_id,
+                name = excluded.name,
+                sku = excluded.sku,
+                barcode = excluded.barcode,
+                brand = excluded.brand,
+                unit = excluded.unit,
+                purchase_cost = excluded.purchase_cost,
+                selling_price = excluded.selling_price,
+                mrp = excluded.mrp,
+                stock_quantity = excluded.stock_quantity,
+                reorder_threshold = excluded.reorder_threshold,
+                hsn_code = excluded.hsn_code,
+                tax_rate = excluded.tax_rate,
+                is_loose_weight = excluded.is_loose_weight,
+                expiry_date = excluded.expiry_date,
+                is_active = excluded.is_active,
+                updated_at = COALESCE(excluded.updated_at, CURRENT_TIMESTAMP)`,
+              [
+                p.id,
+                storeId,
+                p.category_id || null,
+                null,
+                p.name,
+                p.sku || null,
+                effectiveBarcode,
+                p.brand || null,
+                p.unit || 'PCS',
+                Number(p.purchase_cost) || 0,
+                Number(p.selling_price) || 0,
+                Number(p.mrp) || 0,
+                Math.max(0, Number(p.stock_quantity) || 0),
+                p.reorder_threshold !== undefined && p.reorder_threshold !== null && Number.isFinite(Number(p.reorder_threshold))
+                  ? Math.max(0, Number(p.reorder_threshold))
+                  : 10,
+                p.hsn_code || '2106',
+                Number(p.tax_rate) || 0,
+                p.is_loose_weight ? 1 : 0,
+                p.expiry_date || null,
+                pIsActive,
+                p.created_at || null,
+                p.updated_at || null
+              ]
+            );
+          }
         }
       });
-      console.log(`[KiranaOS Mongo] Hydrated ${mongoCats.length} categories & ${mongoProds.length} products into SQLite for ${storeId}`);
+
+      // Push any active local SQLite products that are missing or strictly newer in SQLite -> MongoDB
+      const fullLocalProds = db.query('SELECT * FROM products WHERE store_id = ? AND is_active = 1', [storeId]);
+      const toPush = fullLocalProds.filter((lp) => {
+        const mp = mongoById.get(lp.id);
+        if (!mp) return true;
+        return toEpochMs(lp.updated_at) > toEpochMs(mp.updated_at);
+      });
+      if (toPush.length > 0) {
+        await upsertMongoProductsBatch(toPush);
+      }
+
+      hydratedCatalogAt.set(storeId, Date.now());
+      console.log(
+        `[KiranaOS Mongo] Synced catalog for ${storeId}: pulled ${mongoProds.length}, pushed ${toPush.length}`
+      );
+    } catch (err) {
+      console.warn('[KiranaOS Mongo] Catalog hydration warning:', err.message);
+    } finally {
+      hydratingCatalogPromises.delete(storeId);
     }
-    hydratedCatalogStores.add(storeId);
-  } catch (err) {
-    console.warn('[KiranaOS Mongo] Catalog hydration warning:', err.message);
-  }
+  })();
+
+  hydratingCatalogPromises.set(storeId, run);
+  return run;
 }

@@ -476,6 +476,16 @@ export function runMigrations() {
       created_at TEXT DEFAULT CURRENT_TIMESTAMP
     );
 
+    -- 29. Local-Only Pending Mongo Sync Queue (reconciles offline SQLite mutations -> MongoDB)
+    CREATE TABLE IF NOT EXISTS pending_mongo_ops (
+      id TEXT PRIMARY KEY,
+      store_id TEXT NOT NULL,
+      entity_type TEXT NOT NULL, -- PRODUCT, CATEGORY
+      entity_id TEXT NOT NULL,
+      op TEXT NOT NULL, -- UPSERT, DELETE
+      created_at TEXT DEFAULT CURRENT_TIMESTAMP
+    );
+
     -- Performance Indexes
     CREATE INDEX IF NOT EXISTS idx_products_store_barcode ON products(store_id, barcode);
     CREATE INDEX IF NOT EXISTS idx_products_store_sku ON products(store_id, sku);

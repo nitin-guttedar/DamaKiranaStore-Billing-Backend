@@ -2,16 +2,58 @@ import crypto from 'crypto';
 import { getDb } from '../db/index.js';
 import {
   ensureStoreCatalogHydrated,
-  upsertMongoProduct,
-  deleteMongoProduct,
+  flushPendingMongoOps,
+  recordPendingMongoOp,
+  syncProductToMongoOrQueue,
+  syncProductsBatchToMongoOrQueue,
+  deleteProductFromMongoOrQueue,
   upsertMongoCategory
 } from '../db/mongo.js';
+
+function parseStrictFinite(val) {
+  if (typeof val === 'number') {
+    return Number.isFinite(val) ? val : NaN;
+  }
+  if (typeof val !== 'string') return NaN;
+  const trimmed = val.trim();
+  if (!/^[+-]?(?:\d+(?:\.\d+)?|\.\d+)$/.test(trimmed)) return NaN;
+  const n = Number(trimmed);
+  return Number.isFinite(n) ? n : NaN;
+}
+
+function parseOptionalFinite(val, fallback) {
+  if (val === undefined || val === null || val === '') return fallback;
+  const n = parseStrictFinite(val);
+  return Number.isFinite(n) ? n : fallback;
+}
+
+function findDuplicateItemCode(db, storeId, rawCode, excludeId = null) {
+  const code = String(rawCode || '').trim();
+  if (!code) return null;
+  let sql = `
+    SELECT id, name, barcode, sku
+    FROM products
+    WHERE store_id = ?
+      AND is_active = 1
+      AND (
+        LOWER(TRIM(COALESCE(barcode, ''))) = LOWER(?)
+        OR LOWER(TRIM(COALESCE(sku, ''))) = LOWER(?)
+      )
+  `;
+  const params = [storeId, code, code];
+  if (excludeId) {
+    sql += ' AND id != ?';
+    params.push(excludeId);
+  }
+  sql += ' LIMIT 1';
+  return db.get(sql, params);
+}
 
 export async function getProducts(req, res) {
   try {
     const storeId = req.user.storeId;
-    await ensureStoreCatalogHydrated(storeId);
-    const { q, categoryId, lowStock, activeOnly = '1' } = req.query;
+    const { q, categoryId, lowStock, activeOnly = '1', refresh } = req.query;
+    await ensureStoreCatalogHydrated(storeId, { force: refresh === '1' });
     const db = getDb();
 
     let query = `
@@ -71,30 +113,353 @@ export async function getProducts(req, res) {
   }
 }
 
-function getNextSerialBarcode(db, storeId) {
+function createSerialBarcodeAllocator(db, storeId) {
   const rows = db.query(
-    'SELECT barcode, sku FROM products WHERE store_id = ? AND is_active = 1',
+    'SELECT id, name, barcode, sku, stock_quantity FROM products WHERE store_id = ? AND is_active = 1',
     [storeId]
   );
   const used = new Set();
+  const byBarcode = new Map();
+  const byName = new Map();
   let maxSerial = 99;
+
   for (const r of rows) {
+    if (r.name) byName.set(String(r.name).trim().toLowerCase(), r);
     for (const val of [r.barcode, r.sku]) {
       if (!val) continue;
       const b = String(val).trim();
       if (!b) continue;
       used.add(b);
+      if (val === r.barcode && !byBarcode.has(b)) byBarcode.set(b, r);
       if (/^\d{1,7}$/.test(b)) {
         const n = parseInt(b, 10);
         if (n > maxSerial) maxSerial = n;
       }
     }
   }
-  let next = maxSerial + 1;
-  while (used.has(String(next))) {
-    next++;
+
+  return {
+    used,
+    byBarcode,
+    byName,
+    reserveCode(code) {
+      if (!code) return;
+      const b = String(code).trim();
+      if (!b) return;
+      used.add(b);
+      if (/^\d{1,7}$/.test(b)) {
+        const n = parseInt(b, 10);
+        if (n > maxSerial) maxSerial = n;
+      }
+    },
+    nextCode() {
+      let next = maxSerial + 1;
+      while (used.has(String(next))) {
+        next++;
+      }
+      maxSerial = next;
+      const code = String(next);
+      used.add(code);
+      return code;
+    }
+  };
+}
+
+function getNextSerialBarcode(db, storeId) {
+  return createSerialBarcodeAllocator(db, storeId).nextCode();
+}
+
+export async function bulkUploadProducts(req, res) {
+  const storeId = req.user.storeId;
+  if (!storeId) {
+    return res.status(400).json({ success: false, error: 'Store context required' });
   }
-  return String(next);
+
+  const rows = req.body?.products;
+  const mode = req.body?.mode === 'update' ? 'update' : 'skip';
+
+  if (!Array.isArray(rows) || rows.length === 0) {
+    return res.status(400).json({ success: false, error: 'Upload at least one valid product row.' });
+  }
+  if (rows.length > 2000) {
+    return res.status(400).json({ success: false, error: 'Please upload at most 2000 products per batch.' });
+  }
+
+  await ensureStoreCatalogHydrated(storeId);
+  const db = getDb();
+
+  const existingCategories = db.query(
+    'SELECT id, name FROM categories WHERE store_id = ? AND is_active = 1',
+    [storeId]
+  );
+  const catByName = new Map(
+    existingCategories.map((c) => [String(c.name || '').trim().toLowerCase(), c.id])
+  );
+  const catById = new Set(existingCategories.map((c) => c.id));
+  const allocator = createSerialBarcodeAllocator(db, storeId);
+
+  const affectedIds = [];
+  const createdCategories = [];
+  const errors = [];
+  const skipped = [];
+  let created = 0;
+  let updated = 0;
+
+  try {
+    db.transaction((tx) => {
+      for (let i = 0; i < rows.length; i++) {
+        const rowNum = i + 1;
+        const raw = rows[i] || {};
+        const name = String(raw.name || '').trim();
+        const parsedPrice = parseStrictFinite(raw.sellingPrice);
+        const hasMrp = raw.mrp !== undefined && raw.mrp !== '' && raw.mrp !== null;
+        const rawMrp = hasMrp ? parseStrictFinite(raw.mrp) : parsedPrice;
+        const hasCost = raw.purchaseCost !== undefined && raw.purchaseCost !== '' && raw.purchaseCost !== null;
+        const parsedCost = hasCost ? parseStrictFinite(raw.purchaseCost) : 0;
+        const hasExplicitStock = raw.stockQuantity !== undefined && raw.stockQuantity !== '' && raw.stockQuantity !== null;
+        const rawParsedStock = hasExplicitStock ? parseStrictFinite(raw.stockQuantity) : 0;
+        const parsedStock = Math.max(0, Number.isFinite(rawParsedStock) ? rawParsedStock : 0);
+        const hasReorder = raw.reorderThreshold !== undefined && raw.reorderThreshold !== '' && raw.reorderThreshold !== null;
+        const rawParsedReorder = hasReorder ? parseStrictFinite(raw.reorderThreshold) : 10;
+        const parsedReorder = Math.max(0, Number.isFinite(rawParsedReorder) ? rawParsedReorder : 10);
+        const hasTax = raw.taxRate !== undefined && raw.taxRate !== '' && raw.taxRate !== null;
+        const rawParsedTax = hasTax ? parseStrictFinite(raw.taxRate) : 0;
+        const parsedTax = Math.max(0, Number.isFinite(rawParsedTax) ? rawParsedTax : 0);
+
+        if (
+          !name ||
+          !Number.isFinite(parsedPrice) || parsedPrice < 0 ||
+          !Number.isFinite(rawMrp) || rawMrp < 0 ||
+          !Number.isFinite(parsedCost) || parsedCost < 0 ||
+          (hasExplicitStock && !Number.isFinite(rawParsedStock)) ||
+          (hasReorder && !Number.isFinite(rawParsedReorder)) ||
+          (hasTax && !Number.isFinite(rawParsedTax))
+        ) {
+          errors.push({
+            row: rowNum,
+            name: name || '(unnamed)',
+            reason: 'Valid product name and non-negative numeric fields are required'
+          });
+          continue;
+        }
+
+        const trimmedBarcode = raw.barcode ? String(raw.barcode).trim() : '';
+        const trimmedSku = raw.sku ? String(raw.sku).trim() : null;
+        const trimmedBrand = raw.brand ? String(raw.brand).trim() : null;
+        const unit = raw.unit ? String(raw.unit).trim().toUpperCase() : 'PCS';
+        const hsnCode = raw.hsnCode ? String(raw.hsnCode).trim() : '2106';
+        const isLooseWeight = raw.isLooseWeight === 1 || raw.isLooseWeight === true || String(raw.isLooseWeight).trim() === '1' ? 1 : 0;
+
+        let resolvedCatId = null;
+        if (raw.categoryId && catById.has(String(raw.categoryId).trim())) {
+          resolvedCatId = String(raw.categoryId).trim();
+        } else if (raw.category && String(raw.category).trim()) {
+          const catName = String(raw.category).trim();
+          const normCat = catName.toLowerCase();
+          if (catByName.has(normCat)) {
+            resolvedCatId = catByName.get(normCat);
+          } else {
+            const newCatId = `cat_${crypto.randomUUID()}`;
+            tx.run(
+              'INSERT INTO categories (id, store_id, name, description, is_active) VALUES (?, ?, ?, ?, 1)',
+              [newCatId, storeId, catName, '']
+            );
+            catByName.set(normCat, newCatId);
+            catById.add(newCatId);
+            resolvedCatId = newCatId;
+            createdCategories.push({
+              id: newCatId,
+              store_id: storeId,
+              name: catName,
+              description: '',
+              is_active: 1,
+              created_at: new Date().toISOString()
+            });
+          }
+        }
+
+        const normName = name.toLowerCase();
+        const existingMatch = trimmedBarcode
+          ? allocator.byBarcode.get(trimmedBarcode)
+          : allocator.byName.get(normName);
+
+        if (existingMatch) {
+          if (mode === 'update') {
+            const prevStock = Math.max(0, Number(existingMatch.stock_quantity) || 0);
+            const hasExplicitStock = raw.stockQuantity !== undefined && raw.stockQuantity !== '' && raw.stockQuantity !== null;
+            const nextStock = hasExplicitStock ? parsedStock : prevStock;
+
+            tx.run(
+              `UPDATE products SET
+                name = ?,
+                sku = COALESCE(?, sku),
+                category_id = COALESCE(?, category_id),
+                brand = COALESCE(?, brand),
+                unit = ?,
+                purchase_cost = ?,
+                selling_price = ?,
+                mrp = ?,
+                stock_quantity = ?,
+                reorder_threshold = ?,
+                hsn_code = ?,
+                tax_rate = ?,
+                is_loose_weight = ?,
+                updated_at = CURRENT_TIMESTAMP
+              WHERE id = ? AND store_id = ?`,
+              [
+                name,
+                trimmedSku,
+                resolvedCatId,
+                trimmedBrand,
+                unit,
+                parsedCost,
+                parsedPrice,
+                rawMrp,
+                nextStock,
+                parsedReorder,
+                hsnCode,
+                parsedTax,
+                isLooseWeight,
+                existingMatch.id,
+                storeId
+              ]
+            );
+
+            if (hasExplicitStock && nextStock !== prevStock) {
+              tx.run(
+                `INSERT INTO stock_movements (
+                  id, store_id, product_id, movement_type, quantity, unit_cost, reference_type, reason, created_by
+                ) VALUES (?, ?, ?, 'ADJUSTMENT', ?, ?, 'BULK_UPLOAD', 'Updated via bulk CSV upload', ?)`,
+                [`mov_${crypto.randomUUID()}`, storeId, existingMatch.id, nextStock - prevStock, parsedCost, req.user.userId]
+              );
+            }
+            existingMatch.stock_quantity = nextStock;
+            affectedIds.push(existingMatch.id);
+            updated++;
+          } else {
+            skipped.push({
+              row: rowNum,
+              name,
+              reason: trimmedBarcode
+                ? `Barcode '${trimmedBarcode}' already exists`
+                : `Product '${name}' already exists`
+            });
+          }
+          continue;
+        }
+
+        const finalBarcode = trimmedBarcode || allocator.nextCode();
+        allocator.reserveCode(finalBarcode);
+        const productId = `prd_${crypto.randomUUID()}`;
+
+        tx.run(
+          `INSERT INTO products (
+            id, store_id, category_id, supplier_id, name, sku, barcode, brand, unit,
+            purchase_cost, selling_price, mrp, stock_quantity, reorder_threshold,
+            hsn_code, tax_rate, is_loose_weight, expiry_date, is_active
+          ) VALUES (?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 1)`,
+          [
+            productId,
+            storeId,
+            resolvedCatId,
+            name,
+            trimmedSku,
+            finalBarcode,
+            trimmedBrand,
+            unit,
+            parsedCost,
+            parsedPrice,
+            rawMrp,
+            parsedStock,
+            parsedReorder,
+            hsnCode,
+            parsedTax,
+            isLooseWeight
+          ]
+        );
+
+        if (parsedStock > 0) {
+          tx.run(
+            `INSERT INTO stock_movements (
+              id, store_id, product_id, movement_type, quantity, unit_cost, reference_type, reason, created_by
+            ) VALUES (?, ?, ?, 'OPENING', ?, ?, 'BULK_UPLOAD', 'Opening stock via bulk CSV upload', ?)`,
+            [`mov_${crypto.randomUUID()}`, storeId, productId, parsedStock, parsedCost, req.user.userId]
+          );
+        }
+
+        const insertedStub = { id: productId, name, barcode: finalBarcode, sku: trimmedSku, stock_quantity: parsedStock };
+        allocator.byBarcode.set(finalBarcode, insertedStub);
+        allocator.byName.set(normName, insertedStub);
+        affectedIds.push(productId);
+        created++;
+      }
+    });
+
+    let savedProducts = [];
+    if (affectedIds.length > 0) {
+      const placeholders = affectedIds.map(() => '?').join(', ');
+      savedProducts = db.query(
+        `SELECT p.*, c.name as category_name, s.name as supplier_name
+         FROM products p
+         LEFT JOIN categories c ON p.category_id = c.id
+         LEFT JOIN suppliers s ON p.supplier_id = s.id
+         WHERE p.store_id = ? AND p.id IN (${placeholders})`,
+        [storeId, ...affectedIds]
+      );
+    }
+
+    for (const c of createdCategories) {
+      try {
+        await upsertMongoCategory(c);
+      } catch (e) {
+        recordPendingMongoOp(storeId, 'CATEGORY', c.id, 'UPSERT');
+        console.warn('[KiranaOS Mongo] Bulk category sync warning:', e.message);
+      }
+    }
+    if (savedProducts.length > 0) {
+      await syncProductsBatchToMongoOrQueue(savedProducts, storeId);
+    }
+
+    res.status(201).json({
+      success: true,
+      summary: {
+        total: rows.length,
+        created,
+        updated,
+        skipped: skipped.length,
+        failed: errors.length
+      },
+      skipped,
+      errors,
+      products: savedProducts
+    });
+  } catch (err) {
+    console.error('[KiranaOS Product] Bulk upload error:', err.message);
+    res.status(500).json({ success: false, error: err.message });
+  }
+}
+
+export async function syncProductsCatalog(req, res) {
+  try {
+    const storeId = req.user.storeId;
+    await flushPendingMongoOps(storeId).catch((e) =>
+      console.warn('[KiranaOS Mongo] Flush pending ops warning:', e.message)
+    );
+    await ensureStoreCatalogHydrated(storeId, { force: true });
+    const db = getDb();
+    const products = db.query(
+      `SELECT p.*, c.name as category_name, s.name as supplier_name
+       FROM products p
+       LEFT JOIN categories c ON p.category_id = c.id
+       LEFT JOIN suppliers s ON p.supplier_id = s.id
+       WHERE p.store_id = ? AND p.is_active = 1
+       ORDER BY p.name ASC`,
+      [storeId]
+    );
+    res.json({ success: true, count: products.length, products });
+  } catch (err) {
+    res.status(500).json({ success: false, error: err.message });
+  }
 }
 
 export async function getNextProductCode(req, res) {
@@ -164,23 +529,25 @@ export async function createProduct(req, res) {
   }
 
   const db = getDb();
-  const trimmedBarcode = barcode ? String(barcode).trim() : '';
+  const trimmedBarcode = barcode !== undefined && barcode !== null ? String(barcode).trim() : '';
 
-  // Validate duplicate barcode in store
-  if (trimmedBarcode) {
-    const duplicate = db.get(
-      'SELECT id, name FROM products WHERE store_id = ? AND barcode = ? AND is_active = 1',
-      [storeId, trimmedBarcode]
-    );
-    if (duplicate) {
-      return res.status(400).json({
-        success: false,
-        error: `Barcode '${trimmedBarcode}' is already assigned to '${duplicate.name}'`
-      });
-    }
+  if (!trimmedBarcode) {
+    return res.status(400).json({
+      success: false,
+      error: 'Item code / barcode is required. Products without an item code cannot be added.'
+    });
   }
 
-  const finalBarcode = trimmedBarcode || getNextSerialBarcode(db, storeId);
+  // Validate duplicate barcode / item code in store
+  const duplicate = findDuplicateItemCode(db, storeId, trimmedBarcode);
+  if (duplicate) {
+    return res.status(400).json({
+      success: false,
+      error: `Product '${duplicate.name}' already exists with item code '${trimmedBarcode}'. Products with the same item code cannot be added.`
+    });
+  }
+
+  const finalBarcode = trimmedBarcode;
 
   let cleanCategoryId = null;
   if (categoryId && typeof categoryId === 'string' && categoryId.trim()) {
@@ -221,9 +588,9 @@ export async function createProduct(req, res) {
         parsedPrice,
         parsedMrp,
         parsedStock,
-        parseFloat(reorderThreshold) || 10,
+        Math.max(0, parseOptionalFinite(reorderThreshold, 10)),
         hsnCode,
-        parseFloat(taxRate) || 0,
+        Math.max(0, parseOptionalFinite(taxRate, 0)),
         isLooseWeight ? 1 : 0,
         expiryDate || null
       ]
@@ -248,17 +615,14 @@ export async function createProduct(req, res) {
      WHERE p.id = ?`,
     [productId]
   );
-  try {
-    await upsertMongoProduct(created);
-  } catch (e) {
-    console.warn('[KiranaOS Mongo] Product upsert warning:', e.message);
-  }
+  await syncProductToMongoOrQueue(created);
   res.status(201).json({ success: true, product: created });
 }
 
-export function updateProduct(req, res) {
+export async function updateProduct(req, res) {
   const storeId = req.user.storeId;
   const { id } = req.params;
+  await ensureStoreCatalogHydrated(storeId);
   const db = getDb();
 
   const product = db.get('SELECT * FROM products WHERE id = ? AND store_id = ?', [id, storeId]);
@@ -285,17 +649,23 @@ export function updateProduct(req, res) {
     expiryDate
   } = req.body;
 
-  // Validate duplicate barcode if changed
-  if (barcode && barcode.trim() !== product.barcode) {
-    const duplicate = db.get(
-      'SELECT id, name FROM products WHERE store_id = ? AND barcode = ? AND is_active = 1 AND id != ?',
-      [storeId, barcode.trim(), id]
-    );
-    if (duplicate) {
+  // Validate required and non-duplicate item code when provided
+  if (barcode !== undefined) {
+    const trimmedBarcode = barcode !== null ? String(barcode).trim() : '';
+    if (!trimmedBarcode) {
       return res.status(400).json({
         success: false,
-        error: `Barcode '${barcode}' is already in use by '${duplicate.name}'`
+        error: 'Item code / barcode is required and cannot be empty.'
       });
+    }
+    if (trimmedBarcode.toLowerCase() !== String(product.barcode || '').trim().toLowerCase()) {
+      const duplicate = findDuplicateItemCode(db, storeId, trimmedBarcode, id);
+      if (duplicate) {
+        return res.status(400).json({
+          success: false,
+          error: `Product '${duplicate.name}' already exists with item code '${trimmedBarcode}'. Products with the same item code cannot be added.`
+        });
+      }
     }
   }
 
@@ -349,7 +719,7 @@ export function updateProduct(req, res) {
      WHERE p.id = ?`,
     [id]
   );
-  upsertMongoProduct(updated).catch((e) => console.warn('[KiranaOS Mongo] Product update warning:', e.message));
+  await syncProductToMongoOrQueue(updated);
   res.json({ success: true, product: updated });
 }
 
@@ -405,7 +775,7 @@ export async function adjustStock(req, res) {
   });
 
   const updated = db.get('SELECT * FROM products WHERE id = ?', [productId]);
-  upsertMongoProduct(updated).catch((e) => console.warn('[KiranaOS Mongo] Stock sync warning:', e.message));
+  await syncProductToMongoOrQueue(updated);
   res.json({
     success: true,
     message: previousStock + qty < 0
@@ -445,11 +815,7 @@ export async function deleteProduct(req, res) {
       }
     });
 
-    try {
-      await deleteMongoProduct(id, storeId);
-    } catch (e) {
-      console.warn('[KiranaOS Mongo] Product delete warning:', e.message);
-    }
+    await deleteProductFromMongoOrQueue(id, storeId);
 
     res.json({
       success: true,
@@ -517,7 +883,7 @@ export async function getCategories(req, res) {
   }
 }
 
-export function createCategory(req, res) {
+export async function createCategory(req, res) {
   const storeId = req.user.storeId;
   const { name, description } = req.body;
   if (!name || !name.trim()) {
@@ -532,7 +898,12 @@ export function createCategory(req, res) {
       [id, storeId, name.trim(), description || '']
     );
     const created = db.get('SELECT * FROM categories WHERE id = ?', [id]);
-    upsertMongoCategory(created).catch((e) => console.warn('[KiranaOS Mongo] Category upsert warning:', e.message));
+    try {
+      await upsertMongoCategory(created);
+    } catch (e) {
+      recordPendingMongoOp(storeId, 'CATEGORY', id, 'UPSERT');
+      console.warn('[KiranaOS Mongo] Category upsert warning:', e.message);
+    }
     res.status(201).json({ success: true, category: created });
   } catch (err) {
     res.status(400).json({ success: false, error: 'Category with this name already exists' });

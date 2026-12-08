@@ -5,7 +5,7 @@ import {
   ensureStoreCatalogHydrated,
   ensureStoreSettingsHydrated,
   ensureUserHydratedInSqlite,
-  upsertMongoProduct
+  syncProductsBatchToMongoOrQueue
 } from '../db/mongo.js';
 
 export async function checkout(req, res) {
@@ -51,9 +51,7 @@ export async function checkout(req, res) {
         `SELECT * FROM products WHERE store_id = ? AND id IN (${placeholders})`,
         [storeId, ...productIds]
       );
-      Promise.all(updatedProducts.map((p) => upsertMongoProduct(p))).catch((e) =>
-        console.warn('[KiranaOS Mongo] Checkout stock sync warning:', e.message)
-      );
+      await syncProductsBatchToMongoOrQueue(updatedProducts, storeId);
     }
     res.status(201).json(receipt);
   } catch (err) {
